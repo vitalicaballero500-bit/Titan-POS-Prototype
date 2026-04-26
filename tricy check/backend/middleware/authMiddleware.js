@@ -1,7 +1,9 @@
 const jwt = require('jsonwebtoken');
+// === THE FIX: INJECT DB MODEL FOR LIVE VERIFICATION ===
+const User = require('../models/User'); 
 
-// TIER 1: The Authenticator
-// Verifies the incoming JWT and attaches the decrypted user data to the request.
+// TIER 1: The Authenticator (Zombie JWT Killer)
+// Verifies the incoming JWT AND checks the live database for account status.
 const verifyToken = async (req, res, next) => {
   let token;
 
@@ -15,11 +17,24 @@ const verifyToken = async (req, res, next) => {
   }
 
   try {
-    // Decode the token using your environment secret
+    // 1. Decode the token using your environment secret
     const decoded = jwt.verify(token, process.env.JWT_SECRET);
     
-    // Attach the user's ID and Role to the request for the next phase
-    req.user = decoded;
+    // === THE FIX: THE ZOMBIE JWT KILLER ===
+    // Cryptography is not enough. We must check the live database.
+    const liveUser = await User.findById(decoded.id || decoded._id);
+    
+    if (!liveUser) {
+        return res.status(404).json({ error: 'Account no longer exists in the system.' });
+    }
+
+    if (liveUser.status !== 'Active') {
+        return res.status(403).json({ error: `SECURITY LOCKDOWN: Your account is currently ${liveUser.status}. System access revoked.` });
+    }
+
+    // 2. Attach the user's LIVE ID and LIVE Role to the request
+    // This prevents RBAC Bleed if their role was changed while they were logged in.
+    req.user = { id: liveUser._id, role: liveUser.role };
     
     next();
   } catch (error) {

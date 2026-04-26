@@ -28,15 +28,22 @@ const BookingSchema = new mongoose.Schema({
   dropoffLng: { type: Number },
   
   fare: { type: Number, required: true },
-  // === THE FIX: Injecting Rating Fields ===
+  
+  // === THE FIX: Authorizing the Passenger Note ===
+  passengerNote: { type: String, default: "" },
+
+  // === THE FIX: EXPANDED ENUM DICTIONARY FOR ACTIVE RIDES ===
   status: { 
     type: String, 
-    enum: ['pending', 'accepted', 'completed', 'cancelled'], 
+    enum: ['pending', 'accepted', 'in-transit', 'On Trip', 'in_progress', 'completed', 'cancelled'], 
     default: 'pending' 
   },
   
   rating: { type: Number },
   feedback: { type: String },
+  
+  // === THE FIX: The Anti-Theft Boarding PIN ===
+  boardingPin: { type: String, required: false },
   
   createdAt: { type: Date, default: Date.now }
 });

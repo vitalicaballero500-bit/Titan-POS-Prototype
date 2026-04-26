@@ -1,3 +1,7 @@
+// === THE FIX: GLOBAL IPv4 NETWORK OVERRIDE ===
+const dns = require('dns');
+dns.setDefaultResultOrder('ipv4first');
+
 const express = require('express');
 const cors = require('cors');
 const http = require('http');
@@ -11,11 +15,70 @@ const app = express();
 const bookingRoutes = require('./routes/bookingRoutes'); 
 const authRoutes = require('./routes/authRoutes');
 const Booking = require('./models/Booking'); 
+const User = require('./models/User'); // === THE FIX: INJECT USER MODEL FOR AUTO-PURGE ===
+// === THE FIX: REQUIRE THE SHIELD ===
+const rateLimit = require('express-rate-limit');
 
 connectDB();
 
-app.use(cors({ origin: "*", methods: ["GET", "POST", "PUT", "DELETE"], credentials: true }));
+// Trust proxies if you are deploying on Render, Heroku, or Vercel
+app.set('trust proxy', 1);
+
+// === THE FIX: INTELLIGENT REGEX CORS FIREWALL ===
+app.use(cors({ 
+    origin: function (origin, callback) {
+        // 1. Allow mobile apps (Capacitor/Android/iOS) which often have no origin or custom scheme
+        if (!origin || origin.startsWith('capacitor://') || origin.startsWith('http://localhost') || origin.startsWith('https://localhost')) {
+            return callback(null, true);
+        }
+
+        // 2. The Dynamic Rule Engine
+        const isLocalhost = /^http:\/\/localhost:\d{4}$/.test(origin);
+        const isLocalNetwork = /^http:\/\/192\.168\.\d{1,3}\.\d{1,3}:\d{4}$/.test(origin); // For testing on phone browser
+        const isVercel = /\.vercel\.app$/.test(origin); // Allows ALL Vercel preview URLs
+        const isOfficialDomain = /^https:\/\/(www\.)?tricycheck\.online$/.test(origin); // Your live Hostinger site
+
+        // 3. The Gatekeeper Decision
+        if (isLocalhost || isLocalNetwork || isVercel || isOfficialDomain) {
+            return callback(null, true);
+        }
+
+        // 4. The Block
+        var msg = `The CORS policy for this site does not allow access from the specified Origin: ${origin}`;
+        return callback(new Error(msg), false);
+    },
+    methods: ["GET", "POST", "PUT", "DELETE"],
+    credentials: true 
+}));
+
 app.use(express.json());
+
+// === THE FIX: OPERATION IRON DOME (DDoS & Brute Force Shields) ===
+
+// 1. Global API Shield (Prevents basic spam and Layer 7 DDoS)
+const globalLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000, // 15 minutes
+    max: 500, // Limit each IP to 500 general requests per window
+    message: { error: "Network traffic anomaly detected. Temporary firewall active." }
+});
+app.use('/api/', globalLimiter);
+
+// 2. Strict Auth Shield (Prevents Brute Force & Nodemailer Exhaustion)
+const authLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000, // 15 minutes
+    max: 10, // Limit each IP to 10 login/reset attempts per window
+    message: { error: "SECURITY LOCKDOWN: Too many authentication attempts. Your IP has been temporarily flagged. Please try again in 15 minutes." }
+});
+
+// === THE FIX: INTELLIGENT FIREWALL BYPASS ===
+// Apply strict shield ONLY to sensitive auth routes, BUT allow the public fare-matrix!
+app.use('/api/auth/', (req, res, next) => {
+    if (req.path === '/fare-matrix') {
+        return next(); // Bypass the 10-request ban! Let them read the public fares.
+    }
+    return authLimiter(req, res, next); // Shield everything else!
+});
+app.use('/api/admin/forgot-password', authLimiter);
 
 app.use((req, res, next) => {
   console.log(`📡 REQUEST: [${req.method}] ${req.url}`);
@@ -254,16 +317,57 @@ io.on('connection', (socket) => {
 
   socket.on('join_chat', (data) => socket.join(data.bookingId));
   socket.on('send_message', (data) => io.to(data.bookingId).emit('receive_message', data));
-  socket.on('driver_location_update', (data) => io.emit('driver_location_update', data));
+  // === THE FIX: AUTO-PURGE RADAR TRACKING ===
+  socket.on('driver_location_update', (data) => {
+      socket.driverId = data.driverId; // Bind ID to socket memory
+      io.emit('driver_location_update', data);
+  });
+  
+  socket.on('driver_arrived', (data) => io.emit('driver_arrived', data));
   socket.on('trip_completed', (data) => io.emit('trip_completed', data)); 
 
-  socket.on('disconnect', () => {
+  socket.on('disconnect', async () => {
+    // 1. Clean up Terminal Queues
     for (const terminal in terminalQueues) {
-      terminalQueues[terminal] = terminalQueues[terminal].filter(d => d.socketId !== socket.id);
+      terminalQueues[terminal] = terminalQueues[terminal].filter(d => {
+         if (d.socketId === socket.id) socket.driverId = d.driverId; // Catch ID before deletion
+         return d.socketId !== socket.id;
+      });
       io.to(terminal).emit('queue_updated', terminalQueues[terminal]);
     }
+
+    // 2. === THE FIX: AUTO-PURGE GHOST DRIVERS ===
+    if (socket.driverId) {
+        try {
+            // Instantly force them offline in MongoDB
+            await User.findByIdAndUpdate(socket.driverId, { driverStatus: 'Offline' });
+            console.log(`🧹 AUTO-PURGE: Driver ${socket.driverId} socket dropped. Forced Offline.`);
+            
+            // Broadcast to Admin Map to instantly remove their dot
+            io.emit('driver_location_update', { driverId: socket.driverId, status: 'Offline' });
+        } catch (error) {
+            console.error("Auto-Purge Error:", error);
+        }
+    }
   });
-});
+}); // === THE FIX: THIS MISSING BRACKET CRASHED RENDER ===
+
+// === THE FIX: GLOBAL RADAR PURGE ON STARTUP ===
+// Every time Render restarts or crashes, forcefully wipe all ghost drivers offline
+const runGlobalPurge = async () => {
+    try {
+        const result = await User.updateMany(
+            { role: 'driver', driverStatus: 'Active' }, 
+            { $set: { driverStatus: 'Offline' } }
+        );
+        console.log(`🧹 GLOBAL PURGE COMPLETE: Eradicated ${result.modifiedCount} ghost drivers from the matrix.`);
+    } catch (error) {
+        console.error("Global Purge Error:", error);
+    }
+};
 
 const PORT = process.env.PORT || 5000;
-server.listen(PORT, '0.0.0.0', () => console.log(`🚀 Server running on port ${PORT}`));
+server.listen(PORT, '0.0.0.0', async () => {
+    console.log(`🚀 Server running on port ${PORT}`);
+    await runGlobalPurge(); // Execute the Nuke Protocol
+});

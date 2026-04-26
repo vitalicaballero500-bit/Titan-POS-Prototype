@@ -4,6 +4,29 @@ const Ticket = require('../models/Ticket');
 const Booking = require('../models/Booking');
 const User = require('../models/User');
 const AuditLog = require('../models/AuditLog');
+const axios = require('axios'); // <-- INJECTED HTTP CLIENT FOR BYPASS
+
+// === THE FIX: ENTERPRISE TICKET AUTOMAILER ENGINE ===
+const transporter = {
+    sendMail: async (mailOptions) => {
+        const resendApiKey = process.env.RESEND_API_KEY;
+        if (!resendApiKey) return console.log("Missing RESEND_API_KEY, skipping ticket dispatch email.");
+
+        try {
+            await axios.post('https://api.resend.com/emails', {
+                from: "POSO Command Center <no-reply@tricycheck.online>",
+                to: [mailOptions.to],
+                subject: mailOptions.subject,
+                html: mailOptions.html
+            }, {
+                headers: { 'Authorization': `Bearer ${resendApiKey}`, 'Content-Type': 'application/json' }
+            });
+            console.log(`✅ TICKET AUTOMAILER: Official Notice sent to ${mailOptions.to}`);
+        } catch (error) {
+            console.error("🚨 AUTOMAILER ERROR:", error.response?.data || error.message);
+        }
+    }
+};
 
 const { verifyToken, requireRole } = require('../middleware/authMiddleware');
 
@@ -23,21 +46,42 @@ const logActivity = async (adminId, moduleName, action, details) => {
     } catch (error) { console.error("❌ Audit Logging Error:", error); }
 };
 
-// 1. CREATE A NEW TICKET 
+// === THE FIX: ROLE-AGNOSTIC TICKET CONTROLLER ===
 router.post('/', async (req, res) => {
   try {
-    const { passengerId, bookingId, type, priority, description, location } = req.body;
-    let driverId = null;
+    // We now explicitly accept driverId from the frontend payload
+    const { passengerId, driverId, bookingId, type, priority, description, location } = req.body;
+    let linkedDriverId = driverId || null;
 
-    if (bookingId) {
+    // If a passenger reports a specific booking, auto-link the driver to the ticket
+    if (bookingId && !linkedDriverId) {
       const booking = await Booking.findById(bookingId);
-      if (booking && booking.driverId) { driverId = booking.driverId; }
+      if (booking && booking.driverId) { linkedDriverId = booking.driverId; }
     }
 
-    const newTicket = new Ticket({ passengerId, driverId, bookingId, type, priority, description, location });
+    // Security Check: At least ONE ID must exist
+    if (!passengerId && !linkedDriverId) {
+        return res.status(400).json({ error: "A Passenger ID or Driver ID is required to submit a report." });
+    }
+
+    const newTicket = new Ticket({ 
+        passengerId, 
+        driverId: linkedDriverId, 
+        bookingId, 
+        type, 
+        priority, 
+        description, 
+        location // This saves the F1 GPS snapshot we added to the frontend!
+    });
+    
     await newTicket.save();
     res.status(201).json({ message: "Ticket submitted successfully.", ticket: newTicket });
   } catch (error) {
+    console.error("🚨 Ticket Creation Error:", error);
+    // Unmask Mongoose validation errors so they show up in your terminal logs
+    if (error.name === 'ValidationError') {
+        return res.status(400).json({ error: error.message });
+    }
     res.status(500).json({ error: "Failed to submit ticket." });
   }
 });
@@ -63,29 +107,48 @@ router.put('/:id', verifyToken, requireRole('superadmin', 'dispatcher'), async (
     const { status, adminId, dispatchUnit } = req.body; 
 
     const updateData = { status: status };
-    if (adminId) { updateData.handledBy = adminId; }
+    if (adminId) updateData.handledBy = adminId;
+    if (dispatchUnit !== undefined) updateData.dispatchUnit = dispatchUnit;
 
-    const ticket = await Ticket.findByIdAndUpdate(req.params.id, updateData, { new: true });
+    // === THE FIX: Populate passenger data to acquire their email for the auto-mailer ===
+    const ticket = await Ticket.findByIdAndUpdate(req.params.id, updateData, { new: true }).populate('passengerId', 'firstName lastName email');
+
     if (!ticket) return res.status(404).json({ error: "Ticket not found" });
 
-    let logDetails = `Ticket Type: ${ticket.type} | Priority: ${ticket.priority}`;
-    if (dispatchUnit) logDetails += ` | Dispatched Unit: ${dispatchUnit}`; 
-    await logActivity(adminId, 'reports', `Support Ticket marked as ${status}`, logDetails);
-
-    // === 🚀 PART 1: THE WEBSOCKET DISPATCH PING 🚀 ===
-    if (status === 'In Progress' && ticket.bookingId) {
-        const io = req.app.get('io'); 
-        if (io) {
-            io.emit('sos_dispatched', {
-                bookingId: ticket.bookingId,
-                unitName: dispatchUnit || 'POSO Mobile Patrol'
-            });
-        }
+    // === THE NEW FEATURE: ENTERPRISE RESOLUTION AUTOMAILER ===
+    if (status === 'Resolved' && ticket.passengerId && ticket.passengerId.email) {
+        await transporter.sendMail({
+            to: ticket.passengerId.email,
+            subject: "Official Notice: POSO Support Ticket Resolved",
+            html: `
+              <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 600px; margin: 0 auto; background-color: #ffffff; border-radius: 8px; overflow: hidden; box-shadow: 0 4px 15px rgba(0,0,0,0.1); border: 1px solid #e2e8f0;">
+                  <div style="background-color: #064e3b; padding: 30px 20px; text-align: center; border-bottom: 4px solid #fbbf24;">
+                      <h1 style="color: #ffffff; margin: 0; font-size: 24px; font-weight: 900; letter-spacing: 1px;">POSO COMMAND CENTER</h1>
+                      <p style="color: #34d399; margin: 5px 0 0 0; font-size: 12px; text-transform: uppercase; letter-spacing: 2px;">Calasiao Local Government Unit</p>
+                  </div>
+                  <div style="padding: 40px 30px; background-color: #f8fafc;">
+                      <h2 style="color: #0f172a; font-size: 20px; margin-top: 0;">Case Resolved: ${ticket.type}</h2>
+                      <p style="color: #475569; font-size: 15px; line-height: 1.6;">Dear <b>${ticket.passengerId.firstName}</b>,</p>
+                      <p style="color: #475569; font-size: 15px; line-height: 1.6;">Your recent emergency report or support ticket has been investigated and officially marked as <strong>RESOLVED</strong> by the Calasiao Public Order and Safety Office.</p>
+                      
+                      ${ticket.dispatchUnit ? `
+                      <div style="background-color: #ecfdf5; border-left: 4px solid #10b981; padding: 15px; margin: 25px 0;">
+                          <p style="color: #065f46; margin: 0; font-size: 14px; font-weight: bold;">Responding Unit: <span style="font-family: monospace;">${ticket.dispatchUnit}</span></p>
+                      </div>` : ''}
+                      
+                      <p style="color: #475569; font-size: 14px; line-height: 1.6; margin-bottom: 30px;">Thank you for helping us maintain a safe transportation environment in our municipality.</p>
+                  </div>
+                  <div style="background-color: #1e293b; padding: 20px; text-align: center;">
+                      <p style="color: #475569; font-size: 10px; margin: 0; text-transform: uppercase;">© ${new Date().getFullYear()} Municipality of Calasiao • Automated Dispatch System</p>
+                  </div>
+              </div>
+            `
+        });
     }
 
-    // === 🚀 PART 2: THE INBOX RESOLUTION PING 🚀 ===
-    if (status === 'Resolved' && ticket.passengerId) {
-        await User.findByIdAndUpdate(ticket.passengerId, {
+    // In-App Notification Engine
+    if (ticket.passengerId) {
+        await User.findByIdAndUpdate(ticket.passengerId._id, {
             $push: {
                 notifications: {
                     title: "Emergency Resolved",

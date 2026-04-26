@@ -1,18 +1,20 @@
 const mongoose = require('mongoose');
 
 const ticketSchema = new mongoose.Schema({
-  passengerId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
-  driverId: { type: mongoose.Schema.Types.ObjectId, ref: 'User' }, // Optional (if reported during/after a ride)
-  bookingId: { type: mongoose.Schema.Types.ObjectId, ref: 'Booking' }, // Optional
+  // === THE FIX: UNLOCK TICKET CREATION FOR BOTH ROLES ===
+  passengerId: { type: mongoose.Schema.Types.ObjectId, ref: 'User' }, // Removed required: true
+  driverId: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+  bookingId: { type: mongoose.Schema.Types.ObjectId, ref: 'Booking' }, 
   
+  // === THE FIX: SYNC DATABASE ENUMS WITH FRONTEND UI ===
   type: { 
     type: String, 
-    enum: ['SOS', 'Complaint', 'Lost Item', 'Feedback', 'Other'], 
+    enum: ['General Inquiry', 'Lost Item', 'Driver Complaint', 'Safety Issue', 'App Bug', 'SOS', 'Complaint', 'Feedback', 'Other'], 
     required: true 
   },
   priority: { 
     type: String, 
-    enum: ['Low', 'Medium', 'High', 'CRITICAL'], 
+    enum: ['Normal', 'Low', 'Medium', 'High', 'CRITICAL'], 
     required: true 
   },
   description: { type: String, required: true },
@@ -28,6 +30,9 @@ const ticketSchema = new mongoose.Schema({
     lat: { type: Number },
     lng: { type: Number }
   },
+
+  // === THE FIX: DISPATCH UNIT MEMORY ===
+  dispatchUnit: { type: String, default: null },
 
   // === THE FIX: AUDIT TRAIL MEMORY ===
   handledBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' }, // Tracks which Admin investigated/resolved it

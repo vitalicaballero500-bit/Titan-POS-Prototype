@@ -17,8 +17,28 @@ router.post('/create', async (req, res) => {
         dropoffLat,
         dropoffLng,
         fare, 
-        status 
+        status,
+        passengerNote // <--- INJECTED
     } = req.body;
+
+    // === THE FIX: TARGET 1 - MALICIOUS SPAMMER LOCK ===
+    // Prevent trolls from double-tapping or flooding the dispatch queue
+    const existingRide = await Booking.findOne({
+        passengerId: passengerId,
+        status: { $in: ['pending', 'accepted', 'in-transit'] }
+    });
+
+    if (existingRide) {
+        console.warn(`🚨 SPAM SHIELD ACTIVATED: Passenger ${passengerId} attempted double-booking.`);
+        return res.status(409).json({ 
+            success: false, 
+            message: "You already have an active ride. Please complete or cancel it before booking another." 
+        });
+    }
+
+    // === THE FIX: F1 Enterprise Anti-Theft Generator ===
+    const crypto = require('crypto');
+    const generatedPin = crypto.randomInt(1000, 10000).toString(); // Cryptographically secure 4-digit PIN
 
     const newBooking = new Booking({
       passengerId,       
@@ -30,18 +50,53 @@ router.post('/create', async (req, res) => {
       dropoffLat,
       dropoffLng,
       fare,
-      status: status || "pending"
+      status: status || "pending",
+      boardingPin: generatedPin, // <--- INJECTED SECURITY PAYLOAD
+      passengerNote: passengerNote || "" // <--- INJECTED NOTE PAYLOAD
     });
 
     const savedBooking = await newBooking.save();
-    
     console.log("✅ Booking Success:", savedBooking._id);
     
+    // 1. Immediately release the HTTP request so the Passenger's UI doesn't freeze
     res.status(201).json({ 
         success: true, 
         bookingId: savedBooking._id, 
         booking: savedBooking 
     });
+
+    // === NEW FEATURE: THE 15-SECOND EXPANDING RIPPLE ENGINE ===
+    // This executes in the server background as an asynchronous pulse
+    const io = req.app.get('io');
+    if (io) {
+        const ripples = [1, 2, 4]; // The Expanding Radius distances (in km)
+        const pulseDelay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+        (async () => {
+            for (let i = 0; i < ripples.length; i++) {
+                // FAIL-SAFE: Check the database to see if a driver already took the ride!
+                const currentBookingState = await Booking.findById(savedBooking._id);
+                if (!currentBookingState || currentBookingState.status !== 'pending') {
+                    console.log(`🛑 Ripple Terminated: Ride [${savedBooking._id}] was intercepted.`);
+                    break; 
+                }
+
+                const currentRadius = ripples[i];
+                console.log(`📡 BROADCAST PULSE ${i + 1}: Expanding radar to [${currentRadius}km]...`);
+                
+                // Fire the ping. The Driver's Capacitor App will do the Turf.js math.
+                io.emit('new_ride_request', {
+                    ...savedBooking.toObject(),
+                    searchRadius: currentRadius // The threshold limit for this specific pulse
+                });
+
+                // Wait exactly 15 seconds before launching the next, wider pulse
+                if (i < ripples.length - 1) {
+                    await pulseDelay(15000); 
+                }
+            }
+        })();
+    }
 
   } catch (err) {
     console.error("❌ Database Error:", err);
