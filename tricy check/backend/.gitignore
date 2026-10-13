@@ -1,0 +1,8 @@
+# Firebase Admin Key
+firebase-key.json
+
+# Dependencies
+node_modules/
+
+# Environment Variables
+.env

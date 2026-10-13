@@ -176,103 +176,63 @@ router.get('/drivers/:id/reviews', verifyToken, requireRole('superadmin', 'secre
      res.status(500).json({ error: "Failed to fetch driver reviews" });
   }
 });
-// === 2. REGISTER NEW DRIVER (ENTERPRISE AUTO-MAILER ENGINE) ===
-router.post('/drivers', verifyToken, requireRole('superadmin', 'secretary'), driverUploads, async (req, res) => {
+// === THE FIX: POSO KYC AUDIT ENGINE (APPROVE / REJECT) ===
+
+// 2A. APPROVE DRIVER
+router.put('/drivers/:id/approve', verifyToken, requireRole('superadmin', 'secretary'), async (req, res) => {
   try {
+    const driver = await User.findById(req.params.id);
+    if (!driver || driver.role !== 'driver') return res.status(404).json({ error: "Driver application not found." });
+    if (driver.driverStatus === 'Active') return res.status(400).json({ error: "Driver is already active." });
+
     const adminId = req.body.adminId;
-    
-    // === THE FIX: EXTRACTING LGU FIELDS (RESTORED HOME TODA) ===
-    const { 
-      firstName, lastName, phone, bodyNo, plateNo, 
-      licenseExpiry, orCrExpiry, franchisePermitExpiry, driverStatus,
-      email, address, emergencyContactName, emergencyContactPhone, tricycleColor, bloodType,
-      operatorName, operatorPhone, isBoundary, boundaryFee, homeToda // <-- ADDED
-    } = req.body;
 
-    // === THE FIX: THE MONGODB NULLIFIER ===
-    // If the frontend sends an empty string "", convert it to undefined so MongoDB 'sparse' ignores it.
-    const finalEmail = (email && email.trim() !== "") ? email.trim() : undefined;
-
-    // 2. Validate Uniqueness
-    const existingDriver = await User.findOne({ phone });
-    if (existingDriver) return res.status(400).json({ error: "A driver with this phone number already exists." });
-
-    if (finalEmail) {
-       const existingEmail = await User.findOne({ email: finalEmail });
-       if (existingEmail) return res.status(400).json({ error: "This email is already registered to another user." });
-    }
-
-    // 3. Cryptographic Credential Generation
+    // 1. Cryptographic Credential Generation
+    const crypto = require('crypto');
     const tempPassword = "poso" + crypto.randomInt(1000, 9999).toString();
     const salt = await bcrypt.genSalt(10);
     const hashedPassword = await bcrypt.hash(tempPassword, salt);
-    
-    // Username is strictly their mobile number for easy app login
-    const username = phone; 
 
-    // 4. Handle Network Image Pathing (Cloudinary Engine)
-    let profilePic = '', licensePic = '', orcrPic = '', franchisePic = '';
-    
-    if (req.files) {
-      // Cloudinary automatically provides the live URL in the '.path' property!
-      if (req.files['profilePic']) profilePic = req.files['profilePic'][0].path;
-      if (req.files['licensePic']) licensePic = req.files['licensePic'][0].path;
-      if (req.files['orcrPic']) orcrPic = req.files['orcrPic'][0].path;
-      if (req.files['franchisePic']) franchisePic = req.files['franchisePic'][0].path;
-    }
+    // 2. Activate Account
+    driver.driverStatus = 'Active';
+    driver.password = hashedPassword;
+    driver.requiresPasswordChange = true;
+    driver.rejectionReason = "";
+    await driver.save();
 
-    // === THE FIX: CONSTRUCTING THE FORTRESS DRIVER OBJECT ===
-    const newDriver = new User({
-      role: 'driver',
-      firstName, lastName, phone, username, email: finalEmail, password: hashedPassword,
-      bodyNo, plateNo, driverStatus: driverStatus || 'Pending', homeToda, // <-- ADDED
-      licenseExpiry, orCrExpiry, franchisePermitExpiry,
-      address, emergencyContactName, emergencyContactPhone, tricycleColor, bloodType,
-      operatorName, operatorPhone, isBoundary, boundaryFee,
-      profilePic, licensePic, orcrPic, franchisePic,
-      requiresPasswordChange: true,
-      registeredBy: adminId
-    });
-
-    await newDriver.save();
-
-    // 6. Audit Logging
+    // 3. Audit Logging
     if (adminId) {
-        await logActivity(adminId, 'fleet', 'Registered New Driver', `Body No: ${bodyNo} | Driver: ${firstName} ${lastName}`);
+        await logActivity(adminId, 'fleet', 'Approved Pending Driver', `Body No: ${driver.bodyNo} | Driver: ${driver.firstName} ${driver.lastName}`);
     }
 
-    // 7. Dispatch Official POSO Email (If email provided)
-    if (email) {
-      // === THE FIX: GOOGLE DRIVE STATIC POINTER (DIRECT DOWNLOAD) ===
-const androidAppUrl = "https://drive.google.com/uc?export=download&id=1b1TemvNNIuvVwuNoJKhOksm6SG-vMKZ9";
+    // 4. Dispatch Official POSO Email (If email provided)
+    if (driver.email) {
+      const androidAppUrl = "https://drive.google.com/uc?export=download&id=1b1TemvNNIuvVwuNoJKhOksm6SG-vMKZ9";
       try {
         await transporter.sendMail({
-          to: email,
-          subject: "Official LGU Notice: POSO Driver Credentials",
+          to: driver.email,
+          subject: "Official LGU Notice: Application Approved",
           html: `
             <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 600px; margin: 0 auto; background-color: #ffffff; border-radius: 8px; overflow: hidden; box-shadow: 0 4px 15px rgba(0,0,0,0.1); border: 1px solid #e2e8f0;">
                 <div style="background-color: #064e3b; padding: 30px 20px; text-align: center; border-bottom: 4px solid #fbbf24;">
                     <h1 style="color: #ffffff; margin: 0; font-size: 24px; font-weight: 900; letter-spacing: 1px;">POSO COMMAND CENTER</h1>
-                    <p style="color: #34d399; margin: 5px 0 0 0; font-size: 12px; text-transform: uppercase; letter-spacing: 2px;">Calasiao Local Government Unit</p>
+                    <p style="color: #34d399; margin: 5px 0 0 0; font-size: 12px; text-transform: uppercase; letter-spacing: 2px;">Application Approved</p>
                 </div>
                 <div style="padding: 40px 30px; background-color: #f8fafc;">
-                    <h2 style="color: #0f172a; font-size: 20px; margin-top: 0;">Welcome to the Fleet, ${firstName}!</h2>
-                    <p style="color: #475569; font-size: 15px; line-height: 1.6;">You have been officially registered as a verified LGU driver in the TricyCheck System.</p>
+                    <h2 style="color: #0f172a; font-size: 20px; margin-top: 0;">Welcome to the Fleet, ${driver.firstName}!</h2>
+                    <p style="color: #475569; font-size: 15px; line-height: 1.6;">Your documents have been audited and verified by POSO. You are now cleared for dispatch.</p>
                     
                     <div style="background-color: #ecfdf5; border-left: 4px solid #10b981; padding: 20px; margin: 25px 0;">
                         <p style="color: #065f46; margin: 0 0 10px 0; font-size: 12px; font-weight: bold;">YOUR APP LOGIN CREDENTIALS</p>
-                        <p style="margin: 0 0 5px 0; color: #1e293b; font-size: 14px;"><b>Username:</b> <span style="font-family: monospace; font-size: 16px;">${username}</span></p>
+                        <p style="margin: 0 0 5px 0; color: #1e293b; font-size: 14px;"><b>Username / Phone:</b> <span style="font-family: monospace; font-size: 16px;">${driver.phone}</span></p>
                         <p style="margin: 0; color: #1e293b; font-size: 14px;"><b>Temp Password:</b> <span style="font-family: monospace; font-size: 16px; color: #059669;">${tempPassword}</span></p>
                     </div>
                     
-                    <p style="color: #ef4444; font-size: 13px; font-weight: bold; margin-bottom: 30px;">⚠️ SECURITY ALERT: You will be required to change this temporary password immediately upon your first login.</p>
+                    <p style="color: #ef4444; font-size: 13px; font-weight: bold; margin-bottom: 30px;">⚠️ SECURITY ALERT: You must change this temporary password immediately upon your first login.</p>
                     
                     <div style="text-align: center;">
                         <a href="${androidAppUrl}" style="display: inline-block; padding: 14px 35px; background-color: #059669; color: #ffffff; text-decoration: none; font-weight: bold; font-size: 16px; border-radius: 6px; box-shadow: 0 4px 6px rgba(5, 150, 105, 0.25); text-transform: uppercase; letter-spacing: 1px;">Download Driver App</a>
                     </div>
-                </div>
-                <div style="background-color: #1e293b; padding: 20px; text-align: center;">
-                    <p style="color: #475569; font-size: 10px; margin: 0; text-transform: uppercase;">© ${new Date().getFullYear()} Municipality of Calasiao • Authorized Personnel Only</p>
                 </div>
             </div>
           `
@@ -282,23 +242,74 @@ const androidAppUrl = "https://drive.google.com/uc?export=download&id=1b1TemvNNI
       }
     }
 
-    res.status(201).json({ message: "Driver registered securely.", tempPassword });
-  } catch (error) {
-    console.error("🚨 DATABASE REJECTION:", error);
-    
-    // === THE FIX: UNMASKING MONGOOSE VALIDATION ERRORS ===
-    // If Mongoose rejects the data (e.g., missing field, regex fail), send the EXACT reason to the frontend.
-    if (error.name === 'ValidationError') {
-        const exactError = Object.values(error.errors).map(val => val.message).join(', ');
-        return res.status(400).json({ error: exactError });
-    }
-    // If MongoDB detects a duplicate key (like a phone number that already exists)
-    if (error.code === 11000) {
-        const duplicateField = Object.keys(error.keyValue)[0];
-        return res.status(400).json({ error: `This ${duplicateField} is already registered in the system.` });
+    // 5. Instantly Unlock the Mobile App via WebSockets!
+    const io = req.app.get('io');
+    if (io) {
+        io.emit('account_activated', { userId: driver._id });
     }
 
-    res.status(500).json({ error: "Database transaction failed. Please check your inputs." });
+    res.status(200).json({ message: "Driver approved and activated successfully.", tempPassword });
+  } catch (error) {
+    console.error("Approval Error:", error);
+    res.status(500).json({ error: "Failed to approve driver." });
+  }
+});
+
+// 2B. REJECT DRIVER
+router.put('/drivers/:id/reject', verifyToken, requireRole('superadmin', 'secretary'), async (req, res) => {
+  try {
+    const { adminId, reason } = req.body;
+    if (!reason) return res.status(400).json({ error: "A rejection reason is strictly required." });
+
+    const driver = await User.findById(req.params.id);
+    if (!driver) return res.status(404).json({ error: "Driver application not found." });
+
+    // Set to Rejected
+    driver.driverStatus = 'Rejected';
+    driver.rejectionReason = reason;
+    await driver.save();
+
+    // Audit Logging
+    if (adminId) {
+        await logActivity(adminId, 'fleet', 'Rejected Pending Driver', `Body No: ${driver.bodyNo} | Reason: ${reason}`);
+    }
+
+    // Email the Rejection
+    if (driver.email) {
+      try {
+        await transporter.sendMail({
+          to: driver.email,
+          subject: "POSO Notice: Application Returned",
+          html: `
+            <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 600px; margin: 0 auto; background-color: #ffffff; border-radius: 8px; overflow: hidden; box-shadow: 0 4px 15px rgba(0,0,0,0.1); border: 1px solid #fca5a5;">
+                <div style="background-color: #7f1d1d; padding: 30px 20px; text-align: center; border-bottom: 4px solid #ef4444;">
+                    <h1 style="color: #ffffff; margin: 0; font-size: 24px; font-weight: 900; letter-spacing: 1px;">POSO COMMAND CENTER</h1>
+                    <p style="color: #fca5a5; margin: 5px 0 0 0; font-size: 12px; text-transform: uppercase; letter-spacing: 2px;">Application Needs Revision</p>
+                </div>
+                <div style="padding: 40px 30px; background-color: #fef2f2;">
+                    <h2 style="color: #991b1b; font-size: 18px; margin-top: 0;">Notice to Applicant</h2>
+                    <p style="color: #7f1d1d; font-size: 15px; line-height: 1.6;">Dear <b>${driver.firstName}</b>,</p>
+                    <p style="color: #7f1d1d; font-size: 15px; line-height: 1.6;">Your application to join the TricyCheck fleet has been reviewed and requires corrections before approval.</p>
+                    
+                    <div style="background-color: #fee2e2; border-left: 4px solid #dc2626; padding: 20px; margin: 25px 0;">
+                        <p style="color: #991b1b; margin: 0; font-size: 14px; font-weight: bold;">REASON FOR REJECTION:</p>
+                        <p style="color: #7f1d1d; margin: 5px 0 0 0; font-size: 15px; font-style: italic;">"${reason}"</p>
+                    </div>
+
+                    <p style="color: #7f1d1d; font-size: 15px; line-height: 1.6;">Please open your TricyCheck Driver app to update your details and resubmit your application.</p>
+                </div>
+            </div>
+          `
+        });
+      } catch (mailErr) {
+        console.error("📧 Rejection Mail dispatch failed.", mailErr);
+      }
+    }
+
+    res.status(200).json({ message: "Driver application rejected." });
+  } catch (error) {
+    console.error("Rejection Error:", error);
+    res.status(500).json({ error: "Failed to reject driver." });
   }
 });
 // 3. EDIT EXISTING DRIVER
@@ -985,7 +996,7 @@ router.get('/radar', verifyToken, requireRole('superadmin', 'secretary', 'dispat
         role: 'driver', 
         driverStatus: 'Active', 
         status: 'Active' 
-    }).select('firstName lastName bodyNo phone operatorName isBoundary profilePic');
+    }).select('firstName lastName bodyNo phone operatorName isBoundary profilePic homeToda'); // <-- THE FIX: ADDED homeToda
 
     // 2. Fetch all Active Emergency/Complaint Tickets
     const activeTickets = await Ticket.find({ status: { $in: ['Open', 'In Progress'] } })

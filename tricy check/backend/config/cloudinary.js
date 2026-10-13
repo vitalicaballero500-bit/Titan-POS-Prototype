@@ -14,7 +14,7 @@ const storage = new CloudinaryStorage({
   cloudinary: cloudinary,
   params: {
     folder: 'tricycheck_drivers', // It will create this folder in your Cloudinary account!
-    allowedFormats: ['jpg', 'png', 'jpeg']
+    allowedFormats: ['jpg', 'png', 'jpeg', 'webp', 'pdf'] // THE FIX: PREVENT PDF SERVER CRASH
   }
 });
 

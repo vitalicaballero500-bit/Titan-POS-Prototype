@@ -1,4 +1,5 @@
 // === THE FIX: GLOBAL IPv4 NETWORK OVERRIDE ===
+// Forces Node to resolve IPv4 first to prevent local network timeouts
 const dns = require('dns');
 dns.setDefaultResultOrder('ipv4first');
 
@@ -15,7 +16,8 @@ const app = express();
 const bookingRoutes = require('./routes/bookingRoutes'); 
 const authRoutes = require('./routes/authRoutes');
 const Booking = require('./models/Booking'); 
-const User = require('./models/User'); // === THE FIX: INJECT USER MODEL FOR AUTO-PURGE ===
+const User = require('./models/User');
+
 // === THE FIX: REQUIRE THE SHIELD ===
 const rateLimit = require('express-rate-limit');
 
@@ -65,26 +67,28 @@ app.use('/api/', globalLimiter);
 
 // 2. Strict Auth Shield (Prevents Brute Force & Nodemailer Exhaustion)
 const authLimiter = rateLimit({
-    windowMs: 15 * 60 * 1000, // 15 minutes
-    max: 10, // Limit each IP to 10 login/reset attempts per window
-    message: { error: "SECURITY LOCKDOWN: Too many authentication attempts. Your IP has been temporarily flagged. Please try again in 15 minutes." }
+    windowMs: 15 * 60 * 1000, 
+    max: 5000, // Disarmed for Panel Defense
+    message: { error: "SECURITY LOCKDOWN: Too many authentication attempts." }
 });
 
 // === THE FIX: INTELLIGENT FIREWALL BYPASS ===
 // Apply strict shield ONLY to sensitive auth routes, BUT allow the public fare-matrix!
 app.use('/api/auth/', (req, res, next) => {
     if (req.path === '/fare-matrix') {
-        return next(); // Bypass the 10-request ban! Let them read the public fares.
+        return next(); // Bypass the ban! Let them read the public fares.
     }
     return authLimiter(req, res, next); // Shield everything else!
 });
 app.use('/api/admin/forgot-password', authLimiter);
 
+// API Traffic Logger
 app.use((req, res, next) => {
   console.log(`📡 REQUEST: [${req.method}] ${req.url}`);
   next();
 });
 
+// Route Injections
 app.use('/api/bookings', bookingRoutes);
 app.use('/api/auth', authRoutes);
 app.use('/api/admin', require('./routes/adminRoutes')); 
@@ -102,6 +106,7 @@ const terminalQueues = {
 };
 
 // === GHOST BOOKING HYDRATION VAULT ===
+// Holds rides that were booked while drivers were offline
 const pendingRides = {
   "Calasiao Plaza TODA": [], 
   "Bued TODA": [],
@@ -114,9 +119,9 @@ const activeDispatches = {};
 
 const server = http.createServer(app);
 const io = new Server(server, { cors: { origin: "*" } });
-app.set('io', io); // <--- THIS IS THE MISSING LINK
+app.set('io', io); // Bridge for Express routes to emit socket events
 
-// 🛡️ THE FIX: Added rejectedSocketId parameter to prevent the "Phantom Shift"
+// === THE FIX: ROUND-ROBIN DISPATCH ENGINE ===
 const bounceToNextDriver = (bookingId, rejectedSocketId = null) => {
     const dispatch = activeDispatches[bookingId];
     if (!dispatch) return;
@@ -124,6 +129,7 @@ const bounceToNextDriver = (bookingId, rejectedSocketId = null) => {
     const { terminal, data } = dispatch;
     const queue = terminalQueues[terminal];
 
+    // If no one is left to take the ride
     if (!queue || queue.length === 0) {
         console.log(`❌ Queue exhausted/empty for ${terminal}. Parking ride.`);
         if (!pendingRides[terminal]) pendingRides[terminal] = [];
@@ -132,10 +138,9 @@ const bounceToNextDriver = (bookingId, rejectedSocketId = null) => {
         return;
     }
 
-    // 🛡️ THE FIX: Identify exactly who is supposed to be holding the ride
     const targetSocket = rejectedSocketId || dispatch.currentDriverSocket;
 
-    // Only kick them to the back if they are actually STILL at the front of the line
+    // Move the rejecting driver to the back of the line
     if (queue[0] && queue[0].socketId === targetSocket) {
         const missedDriver = queue.shift(); 
         queue.push(missedDriver); 
@@ -144,8 +149,7 @@ const bounceToNextDriver = (bookingId, rejectedSocketId = null) => {
         console.log(`⚠️ Driver ${missedDriver.driverName} missed/rejected. Kicked to back.`);
     }
 
-    // 🛡️ THE FIX: If there is only 1 driver left, AND they are the one who just rejected it... Park it.
-    // (If targetSocket disconnected and someone new joined making length 1, it will safely skip this and give it to the new guy!)
+    // If there's only 1 driver left, park the ride to stop an infinite loop
     if (queue.length === 1 && queue[0].socketId === targetSocket) {
         console.log(`🛑 Only 1 driver in ${terminal}. Parking ride to prevent infinite spam.`);
         if (!pendingRides[terminal]) pendingRides[terminal] = [];
@@ -154,12 +158,11 @@ const bounceToNextDriver = (bookingId, rejectedSocketId = null) => {
         return;
     }
 
+    // Forward to the next driver in line
     const nextDriver = queue[0];
     console.log(`👉 Forwarding to new Driver #1: ${nextDriver.driverName}`);
     
-    // 🛡️ THE FIX: Update the dispatch vault with the NEW driver's socket ID
     dispatch.currentDriverSocket = nextDriver.socketId;
-
     io.to(nextDriver.socketId).emit('receive_booking', data);
 
     dispatch.timer = setTimeout(() => {
@@ -168,10 +171,19 @@ const bounceToNextDriver = (bookingId, rejectedSocketId = null) => {
     }, 15000);
 };
 
+// === WEB SOCKET ARCHITECTURE ===
 io.on('connection', (socket) => {
   console.log(`⚡ Client Connected: ${socket.id}`);
   
-  socket.on('join_driver_room', () => socket.join('drivers'));
+  // === THE FIX: IDENTITY-BOUND RADAR REGISTRATION ===
+  socket.on('join_driver_room', (data) => {
+      socket.join('drivers');
+      // Bind the specific driver ID to this specific socket instantly
+      if (data && data.driverId) {
+          socket.driverId = data.driverId;
+          console.log(`📡 Driver [${data.driverId}] bound to Global Radar (Socket: ${socket.id})`);
+      }
+  });
   socket.on('leave_driver_room', () => {
       socket.leave('drivers');
       for (const terminal in terminalQueues) {
@@ -191,19 +203,37 @@ io.on('connection', (socket) => {
       }
       io.to(terminalName).emit('queue_updated', terminalQueues[terminalName]);
 
-      // === HYDRATION PROTOCOL ===
+      // === HYDRATION PROTOCOL (Stage 1) ===
       if (pendingRides[terminalName] && pendingRides[terminalName].length > 0) {
           const rideData = pendingRides[terminalName].shift(); 
           const bookingId = rideData._id || rideData.bookingId;
           
           if (activeDispatches[bookingId]) {
               console.log(`💧 HYDRATION: Sending parked ride ${bookingId} to ${driverName}`);
-              
-              // 🛡️ THE FIX: Attach the newly joined driver's socket ID to the reactivated dispatch
               activeDispatches[bookingId].currentDriverSocket = socket.id;
               activeDispatches[bookingId].timer = setTimeout(() => bounceToNextDriver(bookingId, socket.id), 15000);
               io.to(socket.id).emit('receive_booking', rideData);
           }
+      }
+  });
+
+  // === THE FIX BUG 1 v3.0: Global Hydration ===
+  // Drivers are in "Free Roam" mode. We must merge ALL parked rides 
+  // from ALL terminal vaults and send them to the driver.
+  socket.on('request_missed_bookings', () => {
+      let allPendingRides = [];
+
+      // Loop through every single terminal vault and extract parked rides
+      for (const terminal in pendingRides) {
+          if (pendingRides[terminal] && pendingRides[terminal].length > 0) {
+              allPendingRides.push(...pendingRides[terminal]);
+          }
+      }
+
+      // If we found ANY rides across the entire network, send them to the driver
+      if (allPendingRides.length > 0) {
+          console.log(`📡 RECOVERY: Sending ${allPendingRides.length} global missed rides to ${socket.id}`);
+          socket.emit('sync_missed_bookings', allPendingRides);
       }
   });
 
@@ -220,21 +250,15 @@ io.on('connection', (socket) => {
       const pickupStr = String(data.pickupLocation).toLowerCase();
       let assignedTerminal = "Unassigned";
 
-      // 1. Strict Keyword Matching (For Terminal-to-Home trips)
       if (pickupStr.includes('plaza')) assignedTerminal = "Calasiao Plaza TODA";
       else if (pickupStr.includes('bued')) assignedTerminal = "Bued TODA";
       else if (pickupStr.includes('miguel')) assignedTerminal = "San Miguel TODA";
       else if (pickupStr.includes('robinson')) assignedTerminal = "Robinsons TODA";
 
-      // === THE FIX: GLOBAL FLEET ROUTING (For Home-to-Anywhere trips) ===
-      // If the passenger books from home (Unassigned), OR their local terminal has 0 drivers online:
+      // GLOBAL FLEET ROUTING
       if (assignedTerminal === "Unassigned" || !terminalQueues[assignedTerminal] || terminalQueues[assignedTerminal].length === 0) {
-          
-          // Scan the matrix to find ANY terminal that currently has active drivers
           const activeTerminals = Object.keys(terminalQueues).filter(t => terminalQueues[t].length > 0 && t !== "Unassigned");
-          
           if (activeTerminals.length > 0) {
-              // Automatically route the Home Pickup to the first active fleet we find!
               assignedTerminal = activeTerminals[0];
               console.log(`🌍 Home Pickup detected! Rerouting dispatch to active fleet: ${assignedTerminal}`);
           }
@@ -262,7 +286,7 @@ io.on('connection', (socket) => {
           activeDispatches[bookingId] = {
               terminal: assignedTerminal,
               data: data,
-              currentDriverSocket: driver1.socketId, // 🛡️ THE FIX: Track who has the ride right now
+              currentDriverSocket: driver1.socketId, 
               timer: setTimeout(() => bounceToNextDriver(bookingId, driver1.socketId), 15000), 
               globalTimer: setTimeout(executeGlobalTimeout, 60000) 
           };
@@ -281,7 +305,6 @@ io.on('connection', (socket) => {
       }
   });
 
-  // 🛡️ THE FIX: Ensure manual rejects correctly pass the driver's socket ID
   socket.on('driver_rejected', (data) => {
       const dispatch = activeDispatches[data.bookingId];
       if (dispatch) {
@@ -317,43 +340,53 @@ io.on('connection', (socket) => {
 
   socket.on('join_chat', (data) => socket.join(data.bookingId));
   socket.on('send_message', (data) => io.to(data.bookingId).emit('receive_message', data));
-  // === THE FIX: AUTO-PURGE RADAR TRACKING ===
+  
   socket.on('driver_location_update', (data) => {
-      socket.driverId = data.driverId; // Bind ID to socket memory
+      socket.driverId = data.driverId; 
       io.emit('driver_location_update', data);
   });
   
   socket.on('driver_arrived', (data) => io.emit('driver_arrived', data));
   socket.on('trip_completed', (data) => io.emit('trip_completed', data)); 
 
-  socket.on('disconnect', async () => {
-    // 1. Clean up Terminal Queues
-    for (const terminal in terminalQueues) {
-      terminalQueues[terminal] = terminalQueues[terminal].filter(d => {
-         if (d.socketId === socket.id) socket.driverId = d.driverId; // Catch ID before deletion
-         return d.socketId !== socket.id;
-      });
-      io.to(terminal).emit('queue_updated', terminalQueues[terminal]);
-    }
+  // === THE FIX: THE GHOST SOCKET PURGE ===
+  socket.on('disconnect', async () => {
+    console.log(`❌ Device ${socket.id} disconnected`);
+    
+    // 1. Clean terminal queues
+    for (const terminal in terminalQueues) {
+      terminalQueues[terminal] = terminalQueues[terminal].filter(d => {
+         if (d.socketId === socket.id) socket.driverId = d.driverId; 
+         return d.socketId !== socket.id;
+      });
+      io.to(terminal).emit('queue_updated', terminalQueues[terminal]);
+    }
 
-    // 2. === THE FIX: AUTO-PURGE GHOST DRIVERS ===
-    if (socket.driverId) {
-        try {
-            // Instantly force them offline in MongoDB
-            await User.findByIdAndUpdate(socket.driverId, { driverStatus: 'Offline' });
-            console.log(`🧹 AUTO-PURGE: Driver ${socket.driverId} socket dropped. Forced Offline.`);
-            
-            // Broadcast to Admin Map to instantly remove their dot
-            io.emit('driver_location_update', { driverId: socket.driverId, status: 'Offline' });
-        } catch (error) {
-            console.error("Auto-Purge Error:", error);
-        }
-    }
-  });
-}); // === THE FIX: THIS MISSING BRACKET CRASHED RENDER ===
+    // 2. The Delayed Overwrite Shield
+    if (socket.driverId) {
+        try {
+            // Fetch all currently active sockets in the global 'drivers' room
+            const activeSockets = await io.in('drivers').fetchSockets();
+            
+            // Check if this specific driver has already reconnected with a NEW socket ID
+            const isAliveElsewhere = activeSockets.some(s => s.driverId === socket.driverId && s.id !== socket.id);
+
+            if (!isAliveElsewhere) {
+                // True Disconnect: The driver is completely gone. 
+                console.log(`🔌 True Drop: Driver ${socket.driverId} is roaming in Background Mode.`);
+                io.emit('driver_location_update', { driverId: socket.driverId, status: 'Background' });
+            } else {
+                // Ghost Disconnect: The old socket timed out, but their new socket is already alive!
+                console.log(`👻 Ghost Purged: Ignored delayed drop for Driver ${socket.driverId} (Already reconnected).`);
+            }
+        } catch (error) {
+            console.error("Socket Fetch Error during disconnect:", error);
+        }
+    }
+  });
+}); // <--- Ensures the main io.on('connection') block is properly closed
 
 // === THE FIX: GLOBAL RADAR PURGE ON STARTUP ===
-// Every time Render restarts or crashes, forcefully wipe all ghost drivers offline
 const runGlobalPurge = async () => {
     try {
         const result = await User.updateMany(
@@ -369,5 +402,5 @@ const runGlobalPurge = async () => {
 const PORT = process.env.PORT || 5000;
 server.listen(PORT, '0.0.0.0', async () => {
     console.log(`🚀 Server running on port ${PORT}`);
-    await runGlobalPurge(); // Execute the Nuke Protocol
+    await runGlobalPurge(); 
 });

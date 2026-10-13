@@ -49,6 +49,12 @@ const UserSchema = new mongoose.Schema({
     default: 'passenger' 
   },
 
+  // === NEW PUSH NOTIFICATION VAULT ===
+  fcmToken: { 
+    type: String, 
+    default: null 
+  },
+
   status: { 
     type: String, 
     enum: ['Active', 'Suspended', 'Banned'], 
@@ -61,17 +67,15 @@ const UserSchema = new mongoose.Schema({
   plateNo: { type: String, match: [/^[A-Z0-9\s\-]+$/, 'Plate Number must be uppercase alphanumeric only.'] },
   
   // === THE FIX: EXPANDED DICTIONARY TO ALLOW 'OFFLINE' STATE ===
-  driverStatus: { type: String, enum: ['Pending', 'Active', 'Offline', 'Suspended'], default: 'Pending' },
+  // === THE FIX: INJECTED 'Rejected' TO PREVENT ZOMBIE CRASH ===
+  driverStatus: { type: String, enum: ['Pending', 'Active', 'Offline', 'Suspended', 'Rejected'], default: 'Pending' },
   
   // === THE FIX: TRIBUNAL SUSPENSION ENGINE FIELDS ===
   suspensionLiftDate: { type: Date, default: null },
   suspensionReason: { type: String, default: "" },
   
-  // === NEW FEATURE: THE OPERATOR & BOUNDARY ENGINE (REPLACES TODA) ===
-  operatorName: { type: String, default: "Owned", match: [/^[A-Za-z\s\-ñÑ]*$/, 'Operator name can only contain letters.'] },
-  operatorPhone: { type: String, default: "" },
-  isBoundary: { type: Boolean, default: false },
-  boundaryFee: { type: Number, default: 0 },     
+  // === THE FIX: PURGED RENTER/TODA FIELDS & ADDED REJECTION REASON ===
+  rejectionReason: { type: String, default: "" },     
   
   licenseExpiry: { type: Date },
   orCrExpiry: { type: Date },

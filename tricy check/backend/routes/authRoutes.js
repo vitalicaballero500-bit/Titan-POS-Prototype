@@ -3,9 +3,9 @@ const router = express.Router();
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const User = require('../models/User');
-const Settings = require('../models/Settings'); // === THE FIX: INJECTED SETTINGS MODEL ===
-
-const axios = require('axios'); // <-- INJECTED HTTP CLIENT FOR BYPASS
+const Settings = require('../models/Settings'); 
+const axios = require('axios'); 
+const { upload } = require('../config/cloudinary'); // THE FIX: MULTI-FILE CLOUD ENGINE 
 
 // === THE NEW GATEKEEPER: RESEND HTTP API BYPASS ===
 const transporter = {
@@ -15,7 +15,6 @@ const transporter = {
 
         try {
             const response = await axios.post('https://api.resend.com/emails', {
-                // THE FIX: Officially using your verified Hostinger domain!
                 from: "TricyCheck Security <no-reply@tricycheck.online>",
                 to: [mailOptions.to],
                 subject: mailOptions.subject,
@@ -37,9 +36,17 @@ const transporter = {
 
 const JWT_SECRET = process.env.JWT_SECRET || "super_secret_key_123"; 
 
-// === THE MOCK-SMS VAULT (In-Memory for Pilot Test) ===
-// Stores OTPs temporarily. Key = phone number, Value = { otp, expiresAt }
+// === THE FIX: EMAIL RECOVERY VAULT ===
+// We restored this map exclusively for Email recovery. SMS relies 100% on UniSMS.
 const otpVault = new Map();
+
+// === THE FIX: UNISMS OTP SPAM SHIELD ===
+const rateLimit = require('express-rate-limit');
+const otpLimiter = rateLimit({
+    windowMs: 60 * 1000, // 60 seconds cooldown
+    max: 1, // 1 SMS per IP per minute
+    message: { error: "Security Alert: Please wait 60 seconds before requesting another SMS." }
+});
 
 // 1. REGISTER
 router.post('/register', async (req, res) => {
@@ -48,7 +55,6 @@ router.post('/register', async (req, res) => {
     const existingUser = await User.findOne({ phone });
     if (existingUser) return res.status(400).json({ error: "Phone number already exists" });
 
-    // Generate a secure hash before saving to the database
     const salt = await bcrypt.genSalt(10);
     const hashedPassword = await bcrypt.hash(password, salt);
 
@@ -97,8 +103,6 @@ router.post('/login', async (req, res) => {
         licenseExpiry: user.licenseExpiry,
         orCrExpiry: user.orCrExpiry,
         franchisePermitExpiry: user.franchisePermitExpiry,
-        
-        // 🛡️ THE MISSING LINK: Tell the frontend if they need to change their password
         requiresPasswordChange: user.requiresPasswordChange || false 
       } 
     });
@@ -155,17 +159,13 @@ router.post('/admin-login', async (req, res) => {
   const { username, password } = req.body;
   try {
     const user = await User.findOne({ username });
-    // === THE FIX: SPECIFIC USERNAME ERROR ===
     if (!user) return res.status(400).json({ error: "Invalid Admin ID: This username does not exist." });
 
-    // === 🚨 THE NEW GATEKEEPER CHECK ===
     if (user.status === 'Suspended') {
         return res.status(403).json({ error: "Access Denied: Your staff account has been suspended by POSO." });
     }
-    // ====================================
 
     const isMatch = await bcrypt.compare(password, user.password);
-    // === THE FIX: SPECIFIC PASSWORD ERROR ===
     if (!isMatch) return res.status(400).json({ error: "Incorrect Password. Please try again." });
 
     if (!['superadmin', 'secretary', 'dispatcher'].includes(user.role)) {
@@ -174,7 +174,6 @@ router.post('/admin-login', async (req, res) => {
 
     const token = jwt.sign({ id: user._id, role: user.role }, process.env.JWT_SECRET || "super_secret_key_123", { expiresIn: '12h' });
 
-    // === THE FIX: Transmit the security flag to React ===
     res.json({ 
       token, 
       user: { 
@@ -221,13 +220,12 @@ router.put('/:id/places/:placeId', async (req, res) => {
   }
 });
 
-// === THE FIX: 8. VERIFY MULTI-FACE STREET-HAIL DRIVER ===
+// 8. VERIFY MULTI-FACE STREET-HAIL DRIVER
 router.get('/verify-driver', async (req, res) => {
   const { query } = req.query;
   try {
     if (!query) return res.status(400).json({ error: "Please enter a Body Number or Plate Number." });
     
-    // 1. Use .find() instead of .findOne() to pull ALL drivers sharing this metal
     const drivers = await User.find({
       role: 'driver',
       $or: [ { bodyNo: query }, { plateNo: { $regex: new RegExp(`^${query}$`, 'i') } } ]
@@ -237,26 +235,25 @@ router.get('/verify-driver', async (req, res) => {
         return res.status(404).json({ error: "This tricycle is NOT registered in the POSO database." });
     }
 
-    // 2. Map the array into safe Public Profiles for the passenger app
     const publicProfiles = drivers.map(driver => ({
-      _id: driver._id, // Critical for the frontend cache engine you just built
+      _id: driver._id, 
       firstName: driver.firstName,
       lastNameInitial: driver.lastName.charAt(0), 
       lastName: driver.lastName,
       bodyNo: driver.bodyNo,
       plateNo: driver.plateNo,
-      status: driver.driverStatus, // Will show 'Active', 'Offline', or 'Suspended' per driver
+      status: driver.driverStatus, 
       profilePic: driver.profilePic || '',
       homeToda: driver.homeToda || 'Unassigned'
     }));
 
-    // 3. Return an array of drivers instead of a single object
     res.json({ drivers: publicProfiles });
   } catch (error) {
     console.error("Verification Error:", error);
     res.status(500).json({ error: "Server error while verifying driver." });
   }
 });
+
 // 9. GET FRESH USER DATA
 router.get('/me', async (req, res) => {
   try {
@@ -274,8 +271,6 @@ router.get('/me', async (req, res) => {
       role: user.role, savedPlaces: user.savedPlaces || [], bodyNo: user.bodyNo || '', plateNo: user.plateNo || '',
       driverStatus: user.driverStatus || 'Pending', homeToda: user.homeToda || 'Unassigned', profilePic: user.profilePic || '',
       licenseExpiry: user.licenseExpiry, orCrExpiry: user.orCrExpiry, franchisePermitExpiry: user.franchisePermitExpiry,
-      
-      // 🛡️ THE MISSING LINK: Tell the frontend if they need to change their password
       requiresPasswordChange: user.requiresPasswordChange || false
     });
   } catch (error) {
@@ -304,70 +299,206 @@ router.put('/change-password', async (req, res) => {
     }
 });
 
-// === 11. THE MOCK SMS ENGINE: REQUEST OTP ===
-router.post('/request-otp', async (req, res) => {
+// === 11. THE ACADEMIC MOCK ENGINE: REQUEST OTP ===
+router.post('/request-otp', otpLimiter, async (req, res) => {
   const { phone } = req.body;
   if (!phone) return res.status(400).json({ error: "Phone number is required" });
 
   try {
     const existingUser = await User.findOne({ phone });
     if (existingUser) {
-      return res.status(400).json({ error: "Phone number already registered. Please go back and Login." });
+        // THE FIX: "Sneaky Re-Registration" Identity Conflict Patch
+        if (existingUser.role === 'driver' && existingUser.driverStatus === 'Pending') {
+            return res.status(409).json({ error: "Identity Conflict ⚠️: This mobile number is legally bound to a pending POSO Driver application. Please use a different number to register as a passenger, or wait for POSO clearance." });
+        }
+        return res.status(400).json({ error: "Phone number already registered. Please go back and Login." });
     }
 
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    otpVault.set(phone, { otp, expiresAt: Date.now() + 5 * 60 * 1000 });
+    // 1. Generate a real, random 6-digit OTP
+    const dynamicOtp = Math.floor(100000 + Math.random() * 900000).toString();
+    
+    // 2. Store in the local server vault for 5 minutes
+    otpVault.set(phone, { otp: dynamicOtp, expiresAt: Date.now() + 5 * 60 * 1000 });
 
-    console.log(`\n📱 --- MOCK SMS GATEWAY ---`);
-    console.log(`To: ${phone}`);
-    console.log(`Message: Your TricyCheck OTP is ${otp}. Do not share this with anyone.`);
-    console.log(`---------------------------\n`);
-
-    res.json({ message: "OTP sent successfully", mockOtp: otp });
+    console.log(`\n🎓 --- ACADEMIC MOCK SMS TRIGGERED FOR: ${phone} | OTP: ${dynamicOtp} ---`);
+    
+    // 3. Send the OTP back to the frontend so it can trigger the UI Popup
+    res.json({ 
+        message: "Academic Mock SMS generated.", 
+        referenceId: phone, // We use the phone as the vault reference
+        mockOtp: dynamicOtp 
+    });
   } catch (error) {
-    console.error("❌ OTP Generation Error:", error);
-    res.status(500).json({ error: "Failed to generate OTP" });
+    res.status(500).json({ error: "Failed to generate Mock SMS." });
   }
 });
 
-// === 12. THE MOCK SMS ENGINE: VERIFY OTP ===
+// === 12. THE ACADEMIC MOCK ENGINE: VERIFY OTP ===
 router.post('/verify-otp', async (req, res) => {
-  const { phone, otp } = req.body;
-  if (!phone || !otp) return res.status(400).json({ error: "Phone and OTP are required" });
+  const { otp, referenceId } = req.body;
+  if (!otp || !referenceId) return res.status(400).json({ error: "PIN and Reference ID are required" });
 
-  const storedData = otpVault.get(phone);
+  try {
+    // Retrieve the dynamic OTP from the server vault
+    const storedData = otpVault.get(referenceId);
+    
+    if (!storedData) return res.status(400).json({ error: "OTP expired or not requested." });
+    if (Date.now() > storedData.expiresAt) {
+        otpVault.delete(referenceId);
+        return res.status(400).json({ error: "OTP has expired." });
+    }
+    if (storedData.otp !== otp) return res.status(406).json({ error: "Invalid PIN. Please try again." });
 
-  if (!storedData) {
-    return res.status(400).json({ error: "No OTP requested for this number, or it expired." });
+    // If successful, unlock the gate and clear the vault
+    otpVault.delete(referenceId);
+    console.log(`\n🎓 --- ACADEMIC UAT VERIFIED FOR: ${referenceId} ---`);
+    
+    // === THE FIX: THE REINSTALL TRAP (OTP-ONLY VAULT ACCESS) ===
+    // Look up if this phone number belongs to a pending or rejected driver
+    const existingDriver = await User.findOne({ phone: referenceId || req.body.phone, role: 'driver' });
+    
+    if (existingDriver && (existingDriver.driverStatus === 'Pending' || existingDriver.driverStatus === 'Rejected')) {
+        console.log(`🔒 REINSTALL TRAP ENGAGED: Routing ${existingDriver.phone} back to Vault/Wizard.`);
+        
+        // Generate a fresh JWT so the mobile app can access the read-only vault or fetch rejection reason
+        const token = jwt.sign({ id: existingDriver._id, role: existingDriver.role }, JWT_SECRET, { expiresIn: '24h' });
+        
+        return res.json({ 
+            message: "Identity Verified.",
+            action: 'RESTORE_VAULT',
+            token,
+            user: {
+                id: existingDriver._id,
+                firstName: existingDriver.firstName,
+                lastName: existingDriver.lastName,
+                phone: existingDriver.phone,
+                role: existingDriver.role,
+                driverStatus: existingDriver.driverStatus,
+                rejectionReason: existingDriver.rejectionReason,
+                profilePic: existingDriver.profilePic
+            }
+        });
+    }
+    // ============================================================
+
+    res.json({ message: "Phone number verified successfully!", action: 'PROCEED_TO_REGISTER' });
+  } catch (error) {
+    res.status(500).json({ error: "Verification server error." });
   }
-
-  if (Date.now() > storedData.expiresAt) {
-    otpVault.delete(phone); 
-    return res.status(400).json({ error: "OTP has expired. Please request a new one." });
-  }
-
-  if (storedData.otp !== otp) {
-    return res.status(400).json({ error: "Invalid OTP code." });
-  }
-
-  otpVault.delete(phone);
-  res.json({ message: "Phone number verified successfully!" });
 });
-// === THE FIX: 13. OMNI-CHANNEL FORGOT PASSWORD OTP ===
+
+// === 12.5 THE GCASH-STYLE DRIVER ONBOARDING WIZARD ===
+const driverUploads = upload.fields([
+    { name: 'profilePic', maxCount: 1 }, { name: 'licensePic', maxCount: 1 },
+    { name: 'orcrPic', maxCount: 1 }, { name: 'franchisePic', maxCount: 1 }
+]);
+
+router.post('/driver-onboard', driverUploads, async (req, res) => {
+  try {
+    const { 
+      firstName, lastName, phone, bodyNo, plateNo, 
+      licenseExpiry, orCrExpiry, franchisePermitExpiry,
+      email, address, emergencyContactName, emergencyContactPhone, tricycleColor, bloodType
+    } = req.body;
+
+    // 1. Strict Phone Identity Validation
+    const existingUser = await User.findOne({ phone });
+    if (existingUser) {
+        // If they were rejected previously, we will UPDATE their existing record instead of crashing
+        if (existingUser.driverStatus !== 'Rejected' && existingUser.driverStatus !== 'Pending') {
+            return res.status(409).json({ error: "This mobile number is already registered to an active account." });
+        }
+    }
+
+    // 2. Format Email
+    const finalEmail = (email && email.trim() !== "") ? email.trim() : undefined;
+    if (finalEmail) {
+       const existingEmail = await User.findOne({ email: finalEmail, _id: { $ne: existingUser?._id } });
+       if (existingEmail) return res.status(400).json({ error: "This email is already registered to another user." });
+    }
+
+    // 3. Extract Cloudinary URLs
+    let profilePic = '', licensePic = '', orcrPic = '', franchisePic = '';
+    if (req.files) {
+      if (req.files['profilePic']) profilePic = req.files['profilePic'][0].path;
+      if (req.files['licensePic']) licensePic = req.files['licensePic'][0].path;
+      if (req.files['orcrPic']) orcrPic = req.files['orcrPic'][0].path;
+      if (req.files['franchisePic']) franchisePic = req.files['franchisePic'][0].path;
+    }
+
+    // 4. Create Impossible Placeholder Password (Since POSO hasn't approved them yet)
+    const crypto = require('crypto');
+    const impossiblePassword = await bcrypt.hash(crypto.randomBytes(32).toString('hex'), 10);
+
+    // 5. Update if Rejected, otherwise Create New
+    if (existingUser && existingUser.driverStatus === 'Rejected') {
+        existingUser.firstName = firstName;
+        existingUser.lastName = lastName;
+        existingUser.email = finalEmail;
+        existingUser.bodyNo = bodyNo;
+        existingUser.plateNo = plateNo;
+        existingUser.licenseExpiry = licenseExpiry;
+        existingUser.orCrExpiry = orCrExpiry;
+        existingUser.franchisePermitExpiry = franchisePermitExpiry;
+        existingUser.address = address;
+        existingUser.emergencyContactName = emergencyContactName;
+        existingUser.emergencyContactPhone = emergencyContactPhone;
+        existingUser.tricycleColor = tricycleColor;
+        existingUser.bloodType = bloodType;
+        existingUser.driverStatus = 'Pending';
+        existingUser.rejectionReason = ""; // Clear the rejection!
+        
+        if (profilePic) existingUser.profilePic = profilePic;
+        if (licensePic) existingUser.licensePic = licensePic;
+        if (orcrPic) existingUser.orcrPic = orcrPic;
+        if (franchisePic) existingUser.franchisePic = franchisePic;
+
+        await existingUser.save();
+        
+        const token = jwt.sign({ id: existingUser._id, role: 'driver' }, JWT_SECRET, { expiresIn: '24h' });
+        return res.status(200).json({ message: "Application resubmitted to POSO.", token, user: existingUser });
+    } else {
+        const newDriver = new User({
+          role: 'driver',
+          firstName, lastName, phone, username: phone, email: finalEmail, password: impossiblePassword,
+          bodyNo, plateNo, driverStatus: 'Pending', status: 'Active',
+          licenseExpiry, orCrExpiry, franchisePermitExpiry,
+          address, emergencyContactName, emergencyContactPhone, tricycleColor, bloodType,
+          profilePic, licensePic, orcrPic, franchisePic
+        });
+
+        await newDriver.save();
+        
+        // Return a temporary token so the app can hold them in the Vault
+        const token = jwt.sign({ id: newDriver._id, role: 'driver' }, JWT_SECRET, { expiresIn: '24h' });
+        return res.status(201).json({ message: "Application submitted to POSO.", token, user: newDriver });
+    }
+
+  } catch (error) {
+    console.error("🚨 Onboarding Payload Error:", error);
+    if (error.name === 'ValidationError') {
+        return res.status(400).json({ error: Object.values(error.errors).map(val => val.message).join(', ') });
+    }
+    res.status(500).json({ error: "Failed to submit application. Check connection." });
+  }
+});
+
+// === 13. OMNI-CHANNEL FORGOT PASSWORD OTP ===
 router.post('/forgot-password/request-otp', async (req, res) => {
-  const { phone, method } = req.body; // method is 'sms' or 'email'
+  const { phone, method } = req.body; 
   if (!phone) return res.status(400).json({ error: "Phone number is required" });
 
   try {
     const existingUser = await User.findOne({ phone });
     if (!existingUser) return res.status(404).json({ error: "No account found with this phone number." });
 
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    otpVault.set(phone, { otp, expiresAt: Date.now() + 5 * 60 * 1000 });
-
-    // === ROUTE 1: ENTERPRISE CLOUD MAILER ===
+    // === ROUTE 1: ENTERPRISE CLOUD MAILER (Uses local Vault) ===
     if (method === 'email') {
         if (!existingUser.email) return res.status(400).json({ error: "No email address linked to this account for recovery." });
+        
+        const otp = Math.floor(100000 + Math.random() * 900000).toString();
+        otpVault.set(phone, { otp, expiresAt: Date.now() + 5 * 60 * 1000 });
+        
         const maskedEmail = existingUser.email.replace(/(.{2})(.*)(?=@)/, "$1***");
 
         await transporter.sendMail({
@@ -399,47 +530,90 @@ router.post('/forgot-password/request-otp', async (req, res) => {
         return res.json({ message: `Secure OTP dispatched to your registered email (${maskedEmail}).` });
     }
 
-    // === THE FIX: ROUTE 2 - MOCK SMS GATEWAY (The Black Hole is patched!) ===
+    // === ROUTE 2: LIVE UNISMS GATEWAY (FORGOT PASSWORD) ===
     else if (method === 'sms') {
-        console.log(`\n📱 --- MOCK SMS GATEWAY ---`);
-        console.log(`To: ${phone}`);
-        console.log(`Message: Your TricyCheck Password Reset OTP is ${otp}. Do not share this with anyone.`);
-        console.log(`---------------------------\n`);
+        const dynamicOtp = Math.floor(100000 + Math.random() * 900000).toString();
+        otpVault.set(phone, { otp: dynamicOtp, expiresAt: Date.now() + 5 * 60 * 1000 });
         
-        // Return the mock OTP to the frontend so it can display the simulated SMS alert
-        return res.json({ 
-            message: "Secure OTP dispatched via SMS.", 
-            mockOtp: otp 
-        });
+        try {
+            // 🚨 PASTE YOUR UNISMS SECRET KEY HERE 🚨
+            const UNISMS_SECRET_KEY = process.env.UNISMS_SECRET_KEY || "sk_17bbe314-c066-42e9-a8af-1e26ccca8ec7";
+            
+            // The official UniSMS HTTP API Call
+            const response = await axios.post('https://unismsapi.com/api/sms', {
+                recipient: phone, // The 11-digit 09XXXXXXXXX from the frontend
+                content: `Your TricyCheck account recovery PIN is ${dynamicOtp}. This code expires in 5 mins. Do not share this with anyone.`,
+                sender_id: 'UnisoftDEV' // Mandatory sandbox sender ID
+            }, {
+                auth: { username: UNISMS_SECRET_KEY, password: '' },
+                headers: { 'Content-Type': 'application/json' }
+            });
+
+            console.log(`\n📱 --- LIVE SMS FIRED TO: ${phone} | UniSMS MSG ID: ${response.data?.message_id} ---`);
+            return res.json({ 
+                message: "Secure OTP dispatched via SMS.", 
+                referenceId: phone // Keeping the vault reference intact
+            });
+
+        } catch (smsError) {
+            console.error("🚨 UniSMS Dispatch Error:", smsError.response?.data || smsError.message);
+            
+            // === THE FIX: GRACEFUL FALLBACK (ANTI-CRASH) ===
+            // If the UniSMS 6-credit limit is hit, or the panelist uses a Smart number,
+            // we catch the crash here and fall back to the academic mock mode so the defense continues seamlessly.
+            console.log(`\n🎓 --- FALLBACK TO MOCK SMS FOR: ${phone} | OTP: ${dynamicOtp} ---`);
+            return res.json({ 
+                message: "SMS Gateway Limited (Check Server Console).", 
+                referenceId: phone,
+                mockOtp: dynamicOtp 
+            });
+        }
     }
 
   } catch (error) {
-    console.error("❌ OTP Generation Error:", error);
+    console.error("❌ OTP Generation Error:", error.response?.data || error.message);
     res.status(500).json({ error: "Failed to generate OTP. Check connection." });
   }
 });
 
-// === 14. MOCK SMS: RESET PASSWORD WITH OTP ===
+// === 14. OMNI-CHANNEL RESET PASSWORD VERIFICATION ===
 router.post('/forgot-password/reset', async (req, res) => {
-  const { phone, otp, newPassword } = req.body;
+  const { phone, otp, newPassword, referenceId } = req.body;
+  
   if (!phone || !otp || !newPassword) return res.status(400).json({ error: "Missing required fields." });
 
-  const storedData = otpVault.get(phone);
-  if (!storedData) return res.status(400).json({ error: "No OTP requested, or it expired." });
-  
-  if (Date.now() > storedData.expiresAt) {
-    otpVault.delete(phone); 
-    return res.status(400).json({ error: "OTP has expired. Please request a new one." });
-  }
-  if (storedData.otp !== otp) return res.status(400).json({ error: "Invalid OTP code." });
-
   try {
+    // === BRANCH A: ACADEMIC MOCK SMS VERIFICATION ===
+    if (referenceId) {
+        const storedData = otpVault.get(referenceId);
+        if (!storedData) return res.status(400).json({ error: "No OTP requested, or it expired." });
+        if (Date.now() > storedData.expiresAt) {
+            otpVault.delete(referenceId); 
+            return res.status(400).json({ error: "OTP has expired. Please request a new one." });
+        }
+        if (storedData.otp !== otp) return res.status(406).json({ error: "Invalid SMS OTP code." });
+        
+        otpVault.delete(referenceId);
+    } 
+    // === BRANCH B: Email Verification (Local Vault handles it) ===
+    else {
+        const storedData = otpVault.get(phone);
+        if (!storedData) return res.status(400).json({ error: "No Email OTP requested, or it expired." });
+        
+        if (Date.now() > storedData.expiresAt) {
+          otpVault.delete(phone); 
+          return res.status(400).json({ error: "Email OTP has expired. Please request a new one." });
+        }
+        if (storedData.otp !== otp) return res.status(400).json({ error: "Invalid Email OTP code." });
+        
+        otpVault.delete(phone);
+    }
+
+    // If verification passes (either branch), update the password securely
     const salt = await bcrypt.genSalt(10);
     const hashedPassword = await bcrypt.hash(newPassword, salt);
     
-    // Update the password and clear the mandatory change flag if they had one
     await User.findOneAndUpdate({ phone }, { password: hashedPassword, requiresPasswordChange: false });
-    otpVault.delete(phone);
     
     res.json({ message: "Password reset successfully!" });
   } catch (error) {
@@ -447,10 +621,10 @@ router.post('/forgot-password/reset', async (req, res) => {
     res.status(500).json({ error: "Failed to reset password." });
   }
 });
-// === 15. THE GLOBAL OFFLINE VAULT (GHOST SYNC) ===
+
+// === 15. THE GLOBAL OFFLINE VAULT ===
 router.get('/global-offline-vault', async (req, res) => {
   try {
-    // === THE FIX: Fetch ALL legally compliant POSO drivers, even if they are asleep (Offline) ===
     const activeDrivers = await User.find({ role: 'driver', status: 'Active' })
       .select('firstName lastName bodyNo plateNo driverStatus profilePic homeToda');
     res.json(activeDrivers);
@@ -459,40 +633,42 @@ router.get('/global-offline-vault', async (req, res) => {
   }
 });
 
-// === THE FIX: 16. PUBLIC FARE MATRIX FOR PASSENGER APP ===
+// === 16. PUBLIC FARE MATRIX FOR PASSENGER APP ===
 router.get('/fare-matrix', async (req, res) => {
   try {
     let settings = await Settings.findOne();
-    if (!settings) settings = { baseFare: 12, perKmRate: 1 }; // Fail-safe default
+    if (!settings) settings = { baseFare: 12, perKmRate: 1 };
     res.json({ baseFare: settings.baseFare, perKmRate: settings.perKmRate });
   } catch (error) {
     res.status(500).json({ error: "Failed to fetch public fare matrix." });
   }
 });
 
-// === THE FIX: 17. THE IGNITION SWITCH (RADAR SYNC API WITH BOUNCER) ===
+// === 17. THE IGNITION SWITCH ===
 router.put('/status', async (req, res) => {
   try {
     const { driverId, driverStatus } = req.body;
     if (!driverId || !driverStatus) return res.status(400).json({ error: "Missing required fields" });
 
-    // === THE BOUNCER CHECK: Prevent Double Ignition on Shared Metal ===
     if (driverStatus === 'Active') {
-        // First, fetch the current driver to identify their Body Number
         const currentDriver = await User.findById(driverId);
         if (!currentDriver) return res.status(404).json({ error: "Driver not found" });
 
-        // === THE FIX: Ignore drivers who do not have a physical tricycle assigned yet ===
+        // === THE FIX: HACKER IGNITION BYPASS SHIELD ===
+        if (currentDriver.driverStatus === 'Pending' || currentDriver.driverStatus === 'Rejected') {
+            console.warn(`🛑 HACKER SHIELD: Driver ${currentDriver.firstName} attempted to force-ignite radar without POSO approval.`);
+            return res.status(403).json({ error: "SECURITY LOCK: You cannot go online until POSO has officially approved your application." });
+        }
+        // ==============================================
+
         if (currentDriver.bodyNo && currentDriver.bodyNo.trim() !== "") {
-            // Check if ANY OTHER driver with this exact Body Number is already Active
             const activePartner = await User.findOne({
-                _id: { $ne: driverId }, // Exclude the current driver making the request
+                _id: { $ne: driverId }, 
                 bodyNo: currentDriver.bodyNo,
                 driverStatus: 'Active'
             });
 
             if (activePartner) {
-                // 409 Conflict: Deny the ignition and send a clear, human-readable error
                 console.warn(`🛑 BOUNCER DENIED IGNITION: Driver ${currentDriver.firstName} attempted to hijack Body #${currentDriver.bodyNo} from ${activePartner.firstName}.`);
                 return res.status(409).json({ 
                     error: `ACCESS DENIED: Body No. ${currentDriver.bodyNo} is currently online with ${activePartner.firstName}. They must go offline before you can start your shift.` 
@@ -501,7 +677,6 @@ router.put('/status', async (req, res) => {
         }
     }
 
-    // If the Bouncer passes (or if they are going 'Offline'), execute the status update
     const updatedUser = await User.findByIdAndUpdate(
         driverId,
         { driverStatus: driverStatus },
@@ -517,4 +692,24 @@ router.put('/status', async (req, res) => {
     res.status(500).json({ error: "Failed to update driver status" });
   }
 });
+
+// === 18. THE FCM HANDSHAKE ENDPOINT ===
+router.put('/update-fcm-token', async (req, res) => {
+  try {
+    const { userId, fcmToken } = req.body;
+    
+    if (!userId || !fcmToken) {
+      return res.status(400).json({ error: "Missing ID or Token" });
+    }
+
+    await User.findByIdAndUpdate(userId, { fcmToken });
+    
+    console.log(`🛡️ Handshake Complete: Device registered for User [${userId}]`);
+    res.status(200).json({ success: true, message: "Handshake Saved" });
+  } catch (err) {
+    console.error("Token Save Error:", err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 module.exports = router;

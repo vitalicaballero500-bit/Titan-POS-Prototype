@@ -9,7 +9,13 @@ const ticketSchema = new mongoose.Schema({
   // === THE FIX: SYNC DATABASE ENUMS WITH FRONTEND UI ===
   type: { 
     type: String, 
-    enum: ['General Inquiry', 'Lost Item', 'Driver Complaint', 'Safety Issue', 'App Bug', 'SOS', 'Complaint', 'Feedback', 'Other'], 
+    enum: [
+        'General Inquiry', 'Lost Item', 'Driver Complaint', 'Safety Issue', 'App Bug', 'SOS', 'Complaint', 'Feedback', 'Other',
+        // PASSENGER POSO VIOLATIONS
+        'Overcharging / Fare Violation', 'Reckless Driving', 'Harassment / Rude Behavior', 'Refusal to Convey', 'Lost Item Retrieval',
+        // DRIVER POSO VIOLATIONS
+        'Unpaid / Shortchanged Fare', 'Rude / Aggressive Passenger', 'Damaged Tricycle', 'No Show / Scam Booking'
+    ], 
     required: true 
   },
   priority: { 

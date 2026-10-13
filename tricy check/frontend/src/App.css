@@ -1,0 +1,9 @@
+/* === THE FIX: GHOST BACKDROP MEMORY LEAK PREVENTION === */
+#root {
+  width: 100%;
+  height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  position: relative;
+}

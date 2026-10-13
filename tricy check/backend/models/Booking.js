@@ -16,6 +16,7 @@ const BookingSchema = new mongoose.Schema({
   },
 
   passengerName: { type: String, required: true },
+  passengerPhone: { type: String, default: "000" }, // <-- THE FIX: Added Phone Schema
   
   // Location Data
   pickupLocation: { type: String, required: true },
@@ -28,7 +29,11 @@ const BookingSchema = new mongoose.Schema({
   dropoffLng: { type: Number },
   
   fare: { type: Number, required: true },
+  passengerCount: { type: Number, default: 1 }, 
   
+  // === THE FIX: LEGAL DISCOUNT TRACKER ===
+  discountApplied: { type: Boolean, default: false },
+
   // === THE FIX: Authorizing the Passenger Note ===
   passengerNote: { type: String, default: "" },
 

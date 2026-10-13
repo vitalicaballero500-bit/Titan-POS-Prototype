@@ -1,15 +1,44 @@
 const express = require('express');
 const router = express.Router();
 const Booking = require('../models/Booking'); 
+const User = require('../models/User'); // <--- INJECTED TO FETCH DRIVER TOKENS
 
-// 1. CREATE BOOKING
-router.post('/create', async (req, res) => {
+// === THE FIX: EQUIP PHASE 4 SECURITY ARMOR ===
+const { verifyToken, requireRole } = require('../middleware/authMiddleware'); // Ensure path is correct for your folder structure
+
+// === INJECTED: FIREBASE ADMIN SETUP ===
+const admin = require('firebase-admin');
+if (!admin.apps.length) {
+  try {
+    let serviceAccount;
+    
+    // Check if we are in the Cloud (Render) or Local
+    if (process.env.FIREBASE_SERVICE_ACCOUNT) {
+        // Parse the JSON string from Render's Environment Variables
+        serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
+    } else {
+        // Fallback for local laptop testing
+        serviceAccount = require('../firebase-key.json');
+    }
+
+    admin.initializeApp({
+      credential: admin.credential.cert(serviceAccount)
+    });
+    console.log("🔥 Firebase Admin Armor: ONLINE");
+  } catch (error) {
+    console.error("🚨 Firebase Admin Init Error:", error.message);
+  }
+}
+
+// 1. CREATE BOOKING (SHIELDED: Passengers Only)
+router.post('/create', verifyToken, requireRole('passenger'), async (req, res) => {
   try {
     console.log("📥 New Booking Request:", req.body);
 
     const { 
         passengerId, 
         passengerName, 
+        passengerCount,
         pickupLocation, 
         dropoffLocation, 
         pickupLat,
@@ -18,11 +47,10 @@ router.post('/create', async (req, res) => {
         dropoffLng,
         fare, 
         status,
-        passengerNote // <--- INJECTED
+        passengerNote 
     } = req.body;
 
     // === THE FIX: TARGET 1 - MALICIOUS SPAMMER LOCK ===
-    // Prevent trolls from double-tapping or flooding the dispatch queue
     const existingRide = await Booking.findOne({
         passengerId: passengerId,
         status: { $in: ['pending', 'accepted', 'in-transit'] }
@@ -36,13 +64,16 @@ router.post('/create', async (req, res) => {
         });
     }
 
-    // === THE FIX: F1 Enterprise Anti-Theft Generator ===
     const crypto = require('crypto');
-    const generatedPin = crypto.randomInt(1000, 10000).toString(); // Cryptographically secure 4-digit PIN
+    const generatedPin = crypto.randomInt(1000, 10000).toString();
+
+    const passengerData = await User.findById(passengerId);
 
     const newBooking = new Booking({
       passengerId,       
       passengerName: passengerName || "Guest User",
+      passengerPhone: passengerData ? passengerData.phone : "000",
+      passengerCount: passengerCount || 1,
       pickupLocation,
       dropoffLocation,
       pickupLat,
@@ -51,8 +82,8 @@ router.post('/create', async (req, res) => {
       dropoffLng,
       fare,
       status: status || "pending",
-      boardingPin: generatedPin, // <--- INJECTED SECURITY PAYLOAD
-      passengerNote: passengerNote || "" // <--- INJECTED NOTE PAYLOAD
+      boardingPin: generatedPin,
+      passengerNote: passengerNote || "" 
     });
 
     const savedBooking = await newBooking.save();
@@ -64,6 +95,41 @@ router.post('/create', async (req, res) => {
         bookingId: savedBooking._id, 
         booking: savedBooking 
     });
+
+    // === THE ROCKET LAUNCHER: FIREBASE PUSH NOTIFICATION ===
+    try {
+        // Find all active drivers who have registered their phones
+        const activeDrivers = await User.find({ role: 'driver', driverStatus: 'Active', fcmToken: { $ne: null } });
+        const tokens = activeDrivers.map(d => d.fcmToken);
+        
+        if (tokens.length > 0) {
+            // === THE FIX: VALIDATED FCM PAYLOAD ===
+            const message = {
+                notification: {
+                    title: '🛺 New Ride Request!',
+                    body: `Pickup: ${pickupLocation} | Fare: ₱${fare}`
+                },
+                android: {
+                    priority: 'high',
+                    notification: {
+                        sound: 'default',
+                        channel_id: 'high_importance_channel',
+                        defaultVibrateTimings: true, // Let Android handle the hardware motor legally
+                        visibility: 'public' // Show content even on lock screen
+                    }
+                },
+                tokens: tokens
+            };
+            
+            // Blast the signal to Google
+            const pushResponse = await admin.messaging().sendEachForMulticast(message);
+            console.log(`🚀 FIREBASE PUSH FIRED: Woke up ${pushResponse.successCount} sleeping phones!`);
+        } else {
+            console.log(`⚠️ Firebase: No active drivers with FCM tokens found.`);
+        }
+    } catch (pushErr) {
+        console.error("🚨 Firebase Push Failed:", pushErr);
+    }
 
     // === NEW FEATURE: THE 15-SECOND EXPANDING RIPPLE ENGINE ===
     // This executes in the server background as an asynchronous pulse
@@ -104,11 +170,11 @@ router.post('/create', async (req, res) => {
   }
 });
 
-// 2. GET ALL BOOKINGS (For Driver)
-router.get('/all', async (req, res) => {
+// 2. GET ALL PENDING BOOKINGS
+router.get('/pending', async (req, res) => {
   try {
-    const bookings = await Booking.find().sort({ createdAt: -1 });
-    res.json(bookings);
+    const pendingBookings = await Booking.find({ status: 'pending' }).sort({ createdAt: -1 });
+    res.json(pendingBookings);
   } catch (err) {
     res.status(500).json({ message: err.message });
   }
@@ -118,7 +184,6 @@ router.get('/all', async (req, res) => {
 router.get('/history/:userId', async (req, res) => {
   try {
     const history = await Booking.find({ passengerId: req.params.userId })
-      // === THE FIX: Bridge the Driver Data ===
       .populate('driverId', 'firstName lastName bodyNo plateNo phone profilePic') 
       .sort({ createdAt: -1 });
     res.json(history);
@@ -127,7 +192,7 @@ router.get('/history/:userId', async (req, res) => {
   }
 });
 
-// === 3.5. GET DRIVER RIDE HISTORY (THE MISSING BRIDGE!) ===
+// === 3.5. GET DRIVER RIDE HISTORY ===
 router.get('/driver-history/:driverId', async (req, res) => {
   try {
     const history = await Booking.find({ 
@@ -144,7 +209,6 @@ router.get('/driver-history/:driverId', async (req, res) => {
 router.get('/:id', async (req, res) => {
   try {
     const booking = await Booking.findById(req.params.id)
-      // === THE FIX: Bridge the Driver Data including Profile Pic! ===
       .populate('driverId', 'firstName lastName phone bodyNo plateNo profilePic');
       
     if (!booking) return res.status(404).json({ message: "Booking not found" });
@@ -154,31 +218,85 @@ router.get('/:id', async (req, res) => {
   }
 });
 
-// 5. UPDATE STATUS (Now accepts driverId)
-router.put('/:id', async (req, res) => {
+// 5. UPDATE STATUS (WITH ATOMIC LOCK & SHIELD)
+// === THE FIX: Added 'passenger' to role array so they can cancel rides! ===
+router.put('/:id', verifyToken, requireRole('driver', 'admin', 'passenger'), async (req, res) => {
   try {
-    const { status, driverId } = req.body; 
+    const { status, driverId, fare, discountApplied, cancelReason } = req.body; 
     
-    // === NEW TRACKING BEACON ===
+    // === THE FIX: PASSENGER SECURITY GATE ===
+    // If a passenger accesses this route, they are ONLY allowed to cancel. Block malicious hacks.
+    if (req.user?.role === 'passenger' && status !== 'cancelled') {
+        console.warn(`🚨 SECURITY BREACH AVERTED: Passenger attempted to change ride status to [${status}].`);
+        return res.status(403).json({ error: "Access Denied", message: "Passengers can only cancel rides." });
+    }
+
     console.log(`🛠️ SAVING RIDE: Status is [${status}], Driver ID is [${driverId || "MISSING!"}]`);
 
     const updateData = { status: status };
-    if (driverId) {
-      updateData.driverId = driverId; 
+    if (driverId) updateData.driverId = driverId; 
+    if (fare !== undefined) updateData.fare = fare;
+    if (discountApplied !== undefined) updateData.discountApplied = discountApplied;
+    if (cancelReason !== undefined) updateData.cancelReason = cancelReason;
+
+    // === MONGODB ATOMIC LOCK ===
+    let query = { _id: req.params.id };
+
+    if (status === 'accepted') {
+        query.status = 'pending';
     }
 
-    const updatedBooking = await Booking.findByIdAndUpdate(
-      req.params.id,
+    const updatedBooking = await Booking.findOneAndUpdate(
+      query,
       updateData,
       { new: true }
     );
+
+    if (!updatedBooking) {
+        if (status === 'accepted') {
+            return res.status(409).json({ error: "Ride Taken", message: "Another driver already accepted this request." });
+        }
+        return res.status(404).json({ error: "Not Found", message: "Booking not found or already completed." });
+    }
+
+    // === THE FIX: ISOLATED NOTIFICATION VAULT ===
+    // This executes background hardware logic. If Google Firebase or Sockets crash here, 
+    // the try/catch swallows the error so the mobile app doesn't freeze or show "Connection Error".
+    try {
+        const io = req.app.get('io');
+        if (io) {
+            if (status === 'cancelled') {
+                io.emit('ride_cancelled', { bookingId: updatedBooking._id, reason: cancelReason || "Cancelled by User" });
+            } else if (status === 'accepted') {
+                io.emit('ride_accepted', updatedBooking);
+            }
+        }
+
+        // Silent Firebase Push Notification (Alert the driver if passenger cancels)
+        if (status === 'cancelled' && updatedBooking.driverId && req.user?.role === 'passenger') {
+            const driver = await User.findById(updatedBooking.driverId);
+            if (driver && driver.fcmToken) {
+                await admin.messaging().send({
+                    token: driver.fcmToken,
+                    notification: { title: '❌ Ride Canceled', body: 'The passenger has canceled the trip.' },
+                    android: { priority: 'high' }
+                });
+            }
+        }
+    } catch (vaultError) {
+        console.error("🚨 ISOLATED VAULT ERROR (Safe to Ignore):", vaultError.message);
+    }
+    // ===========================================
+
+    // Safely return success to the phone app
     res.json(updatedBooking);
   } catch (err) {
+    console.error("❌ Route Error:", err);
     res.status(500).json({ message: err.message });
   }
 });
 
-// 6. DELETE BOOKING (For when Driver rejects or Passenger cancels)
+// 6. DELETE BOOKING
 router.delete('/delete/:id', async (req, res) => {
   try {
     await Booking.findByIdAndDelete(req.params.id);
@@ -187,15 +305,16 @@ router.delete('/delete/:id', async (req, res) => {
     res.status(500).json({ message: err.message });
   }
 });
-// === NEW: SAVE 5-STAR RATING & FEEDBACK ===
+
+// === NEW: SAVE TRIP COMMENT (RATINGS PURGED) ===
 router.put('/:id/rate', async (req, res) => {
   try {
-    const { rating, feedback } = req.body;
-    // Updates the booking with the passenger's rating
-    const booking = await Booking.findByIdAndUpdate(req.params.id, { rating, feedback }, { new: true });
+    const { feedback } = req.body;
+    const booking = await Booking.findByIdAndUpdate(req.params.id, { feedback }, { new: true });
     res.json(booking);
   } catch (error) {
-    res.status(500).json({ error: "Failed to submit rating" });
+    res.status(500).json({ error: "Failed to submit comment" });
   }
 });
+
 module.exports = router;

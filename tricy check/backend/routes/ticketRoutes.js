@@ -90,7 +90,7 @@ router.post('/', async (req, res) => {
 router.get('/', verifyToken, requireRole('superadmin', 'dispatcher', 'secretary'), async (req, res) => {
   try {
     const tickets = await Ticket.find()
-      .populate('passengerId', 'firstName lastName phone')
+      .populate('passengerId', 'firstName lastName phone email') // <-- ADDED EMAIL
       .populate('driverId', 'firstName lastName bodyNo plateNo phone')
       .populate('handledBy', 'firstName lastName role') 
       .sort({ createdAt: -1 }); 
@@ -115,48 +115,83 @@ router.put('/:id', verifyToken, requireRole('superadmin', 'dispatcher'), async (
 
     if (!ticket) return res.status(404).json({ error: "Ticket not found" });
 
-    // === THE NEW FEATURE: ENTERPRISE RESOLUTION AUTOMAILER ===
-    if (status === 'Resolved' && ticket.passengerId && ticket.passengerId.email) {
-        await transporter.sendMail({
-            to: ticket.passengerId.email,
-            subject: "Official Notice: POSO Support Ticket Resolved",
-            html: `
-              <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 600px; margin: 0 auto; background-color: #ffffff; border-radius: 8px; overflow: hidden; box-shadow: 0 4px 15px rgba(0,0,0,0.1); border: 1px solid #e2e8f0;">
-                  <div style="background-color: #064e3b; padding: 30px 20px; text-align: center; border-bottom: 4px solid #fbbf24;">
-                      <h1 style="color: #ffffff; margin: 0; font-size: 24px; font-weight: 900; letter-spacing: 1px;">POSO COMMAND CENTER</h1>
-                      <p style="color: #34d399; margin: 5px 0 0 0; font-size: 12px; text-transform: uppercase; letter-spacing: 2px;">Calasiao Local Government Unit</p>
-                  </div>
-                  <div style="padding: 40px 30px; background-color: #f8fafc;">
-                      <h2 style="color: #0f172a; font-size: 20px; margin-top: 0;">Case Resolved: ${ticket.type}</h2>
-                      <p style="color: #475569; font-size: 15px; line-height: 1.6;">Dear <b>${ticket.passengerId.firstName}</b>,</p>
-                      <p style="color: #475569; font-size: 15px; line-height: 1.6;">Your recent emergency report or support ticket has been investigated and officially marked as <strong>RESOLVED</strong> by the Calasiao Public Order and Safety Office.</p>
-                      
-                      ${ticket.dispatchUnit ? `
-                      <div style="background-color: #ecfdf5; border-left: 4px solid #10b981; padding: 15px; margin: 25px 0;">
-                          <p style="color: #065f46; margin: 0; font-size: 14px; font-weight: bold;">Responding Unit: <span style="font-family: monospace;">${ticket.dispatchUnit}</span></p>
-                      </div>` : ''}
-                      
-                      <p style="color: #475569; font-size: 14px; line-height: 1.6; margin-bottom: 30px;">Thank you for helping us maintain a safe transportation environment in our municipality.</p>
-                  </div>
-                  <div style="background-color: #1e293b; padding: 20px; text-align: center;">
-                      <p style="color: #475569; font-size: 10px; margin: 0; text-transform: uppercase;">© ${new Date().getFullYear()} Municipality of Calasiao • Automated Dispatch System</p>
-                  </div>
-              </div>
-            `
-        });
+    // === THE UPGRADED FEATURE: OMNI-STATE PASSENGER ASSURANCE ENGINE ===
+    let notifTitle = "";
+    let notifMessage = "";
+    let notifType = "info";
+    let emailSubject = "";
+    let emailHeadline = "";
+    let emailBody = "";
+
+    if (status === 'In Progress') {
+        notifTitle = "Investigation Started";
+        notifMessage = `Ticket ID: ${ticket._id.toString().slice(-6)}\nPOSO has received your report and is currently investigating the situation.`;
+        notifType = "info"; // Blue in UI
+        emailSubject = "Official Notice: Investigation Started";
+        emailHeadline = `Investigation Started: ${ticket.type}`;
+        emailBody = "The Calasiao Public Order and Safety Office has reviewed your report and initiated an official investigation into the matter.";
+    } else if (status === 'Resolved') {
+        notifTitle = "Emergency Resolved";
+        notifMessage = `Ticket ID: ${ticket._id.toString().slice(-6)}\nPOSO has officially closed your emergency report. Local authorities have been notified if applicable.`;
+        notifType = "success"; // Green in UI
+        emailSubject = "Official Notice: POSO Support Ticket Resolved";
+        emailHeadline = `Case Resolved: ${ticket.type}`;
+        emailBody = "Your recent emergency report or support ticket has been investigated and officially marked as <strong>RESOLVED</strong> by the Calasiao Public Order and Safety Office.";
+    } else if (status === 'Dismissed') {
+        notifTitle = "Ticket Dismissed";
+        notifMessage = `Ticket ID: ${ticket._id.toString().slice(-6)}\nYour ticket has been reviewed and dismissed by the administration.`;
+        notifType = "warning"; // Red in UI
+        emailSubject = "Official Notice: POSO Support Ticket Dismissed";
+        emailHeadline = `Case Dismissed: ${ticket.type}`;
+        emailBody = "Your recent report has been reviewed by our administration and officially <strong>DISMISSED</strong>. If you believe this is an error, please visit the POSO LGU office.";
     }
 
-    // In-App Notification Engine
-    if (ticket.passengerId) {
-        await User.findByIdAndUpdate(ticket.passengerId._id, {
-            $push: {
-                notifications: {
-                    title: "Emergency Resolved",
-                    message: `Ticket ID: ${ticket._id.toString().slice(-6)}\nPOSO has officially closed your emergency report. Local authorities have been notified if applicable.`,
-                    type: "success"
+    // Fire the Dual-Transmission Engine only if the status triggers an alert
+    if (['In Progress', 'Resolved', 'Dismissed'].includes(status)) {
+        
+        // 1. Email Transmission (If passenger has an email on file)
+        if (ticket.passengerId && ticket.passengerId.email) {
+            await transporter.sendMail({
+                to: ticket.passengerId.email,
+                subject: emailSubject,
+                html: `
+                  <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 600px; margin: 0 auto; background-color: #ffffff; border-radius: 8px; overflow: hidden; box-shadow: 0 4px 15px rgba(0,0,0,0.1); border: 1px solid #e2e8f0;">
+                      <div style="background-color: #064e3b; padding: 30px 20px; text-align: center; border-bottom: 4px solid #fbbf24;">
+                          <h1 style="color: #ffffff; margin: 0; font-size: 24px; font-weight: 900; letter-spacing: 1px;">POSO COMMAND CENTER</h1>
+                          <p style="color: #34d399; margin: 5px 0 0 0; font-size: 12px; text-transform: uppercase; letter-spacing: 2px;">Calasiao Local Government Unit</p>
+                      </div>
+                      <div style="padding: 40px 30px; background-color: #f8fafc;">
+                          <h2 style="color: #0f172a; font-size: 20px; margin-top: 0;">${emailHeadline}</h2>
+                          <p style="color: #475569; font-size: 15px; line-height: 1.6;">Dear <b>${ticket.passengerId.firstName}</b>,</p>
+                          <p style="color: #475569; font-size: 15px; line-height: 1.6;">${emailBody}</p>
+                          
+                          ${ticket.dispatchUnit && status !== 'Dismissed' ? `
+                          <div style="background-color: #ecfdf5; border-left: 4px solid #10b981; padding: 15px; margin: 25px 0;">
+                              <p style="color: #065f46; margin: 0; font-size: 14px; font-weight: bold;">Responding Unit: <span style="font-family: monospace;">${ticket.dispatchUnit}</span></p>
+                          </div>` : ''}
+                          
+                          <p style="color: #475569; font-size: 14px; line-height: 1.6; margin-bottom: 30px;">Thank you for helping us maintain a safe transportation environment in our municipality.</p>
+                      </div>
+                      <div style="background-color: #1e293b; padding: 20px; text-align: center;">
+                          <p style="color: #475569; font-size: 10px; margin: 0; text-transform: uppercase;">© ${new Date().getFullYear()} Municipality of Calasiao • Automated Dispatch System</p>
+                      </div>
+                  </div>
+                `
+            });
+        }
+
+        // 2. In-App Notification Transmission
+        if (ticket.passengerId) {
+            await User.findByIdAndUpdate(ticket.passengerId._id, {
+                $push: {
+                    notifications: {
+                        title: notifTitle,
+                        message: notifMessage,
+                        type: notifType
+                    }
                 }
-            }
-        });
+            });
+        }
     }
 
     res.json(ticket);

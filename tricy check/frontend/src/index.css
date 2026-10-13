@@ -1,0 +1,101 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* === THE FIX: NATIVE TOUCH LOCKDOWN === */
+* {
+  -webkit-tap-highlight-color: transparent !important; /* Kills the blue flash when tapping buttons */
+  -webkit-touch-callout: none !important; /* Kills the iOS popup menu on long press */
+  user-select: none; /* Kills text highlighting so it feels like a compiled app */
+}
+
+/* Allow text selection ONLY in inputs and textareas */
+input, textarea {
+  user-select: auto;
+}
+
+/* === Custom Animations === */
+
+/* Slide Up (For Bottom Sheets) */
+@keyframes slideUp {
+  from { transform: translateY(100%); }
+  to { transform: translateY(0); }
+}
+
+/* Slide Right (For Sidebar) */
+@keyframes slideRight {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(0); }
+}
+
+.animate-slide-up {
+  animation: slideUp 0.3s ease-out forwards;
+}
+
+.animate-slide-right {
+  animation: slideRight 0.3s ease-out forwards;
+}
+/* === THE FIX: Capacitor Hardware Bridge & Viewport Lock === */
+@layer utilities {
+  .pb-safe {
+    /* This grabs the exact pixel height of the Xiaomi navigation bar! */
+    padding-bottom: var(--safe-area-inset-bottom, 32px) !important;
+  }
+  .pt-safe {
+    padding-top: var(--safe-area-inset-top, 32px) !important;
+  }
+}
+
+body {
+  background-color: #f8fafc; 
+  overflow: hidden; /* This completely destroys the phantom scrolling bug */
+  overscroll-behavior-y: none; /* === THE FIX: KILLS iOS/ANDROID RUBBER-BAND BOUNCE === */
+  overscroll-behavior-x: none;
+}
+/* === NEW FEATURE: GPU-Accelerated Vehicle Gliding === */
+.leaflet-marker-icon, .leaflet-marker-shadow {
+    /* This forces the vehicle to drive smoothly to the next GPS ping instead of teleporting */
+    transition: transform 0.8s linear, opacity 0.3s ease-in-out !important;
+    will-change: transform;
+}
+/* === THE FIX: LEAFLET Z-INDEX WARS & UI CLEANUP === */
+.leaflet-top, .leaflet-bottom {
+  z-index: 400 !important; /* Forces Leaflet controls underneath our React Modals (z-9999) */
+}
+.leaflet-control-attribution {
+  display: none !important; /* Hides the clunky Leaflet watermark for a clean mobile look */
+}
+/* === NEW FEATURE: NATIVE iOS PAGE TRANSITIONS === */
+@keyframes iosSlideIn {
+  0% { 
+    opacity: 0.3; 
+    transform: translateX(40px); 
+  }
+  100% { 
+    opacity: 1; 
+    transform: translateX(0); 
+  }
+}
+
+/* Because React Router swaps out the immediate child of #root on every navigation,
+  this globally forces every new screen to animate in automatically. 
+  Zero extra libraries required. 
+*/
+#root > div {
+  animation: iosSlideIn 0.35s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  will-change: transform, opacity;
+}
+/* === NEW FEATURE: ENTERPRISE SKELETON SHIMMER === */
+@keyframes shimmer {
+  0% { background-position: -1000px 0; }
+  100% { background-position: 1000px 0; }
+}
+
+.skeleton-box {
+  background: #e2e8f0;
+  background-image: linear-gradient(to right, #e2e8f0 0%, #f8fafc 20%, #e2e8f0 40%, #e2e8f0 100%);
+  background-repeat: no-repeat;
+  background-size: 1000px 100%;
+  animation: shimmer 2s infinite linear forwards;
+  border-radius: 0.75rem; /* Matches your rounded-xl F1 styling */
+}

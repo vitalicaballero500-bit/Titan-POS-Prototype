@@ -1,0 +1,11 @@
+{
+  "appId": "com.tricycheck.app",
+  "appName": "TricyCheck",
+  "webDir": "dist",
+  "plugins": {
+    "StatusBar": {
+      "style": "DARK",
+      "backgroundColor": "#00B14F"
+    }
+  }
+}
