@@ -50,10 +50,10 @@ router.post('/create', verifyToken, requireRole('passenger'), async (req, res) =
         passengerNote 
     } = req.body;
 
-    // === THE FIX: TARGET 1 - MALICIOUS SPAMMER LOCK ===
+    // === THE FIX: TARGET 1 - MALICIOUS SPAMMER LOCK (ALL ACTIVE STATUSES) ===
     const existingRide = await Booking.findOne({
         passengerId: passengerId,
-        status: { $in: ['pending', 'accepted', 'in-transit'] }
+        status: { $in: ['pending', 'accepted', 'arrived', 'in_transit', 'in-transit', 'On Trip', 'in_progress'] }
     });
 
     if (existingRide) {
@@ -68,6 +68,12 @@ router.post('/create', verifyToken, requireRole('passenger'), async (req, res) =
     const generatedPin = crypto.randomInt(1000, 10000).toString();
 
     const passengerData = await User.findById(passengerId);
+    if (passengerData && (passengerData.status === 'Suspended' || passengerData.status === 'Banned')) {
+        return res.status(403).json({
+            success: false,
+            message: `Booking Restricted (${passengerData.offenseTier || passengerData.status}): ${passengerData.suspensionReason || 'Contact POSO for assistance.'}`
+        });
+    }
 
     const newBooking = new Booking({
       passengerId,       
@@ -205,6 +211,29 @@ router.get('/driver-history/:driverId', async (req, res) => {
   }
 });
 
+// === 3.8. CRASH & AMNESIA RECOVERY: GET ACTIVE SESSION FOR PASSENGER OR DRIVER ===
+router.get('/active-session/:userId', async (req, res) => {
+  try {
+    const { userId } = req.params;
+    const activeStatuses = ['pending', 'accepted', 'arrived', 'in_transit', 'in-transit', 'On Trip', 'in_progress'];
+
+    const activeBooking = await Booking.findOne({
+      $or: [{ passengerId: userId }, { driverId: userId }],
+      status: { $in: activeStatuses }
+    })
+      .populate('driverId', 'firstName lastName phone bodyNo plateNo profilePic')
+      .sort({ createdAt: -1 });
+
+    if (!activeBooking) {
+      return res.json({ active: false, booking: null });
+    }
+
+    res.json({ active: true, booking: activeBooking });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
 // 4. GET SINGLE BOOKING
 router.get('/:id', async (req, res) => {
   try {
@@ -259,26 +288,47 @@ router.put('/:id', verifyToken, requireRole('driver', 'admin', 'passenger'), asy
         return res.status(404).json({ error: "Not Found", message: "Booking not found or already completed." });
     }
 
-    // === THE FIX: ISOLATED NOTIFICATION VAULT ===
-    // This executes background hardware logic. If Google Firebase or Sockets crash here, 
-    // the try/catch swallows the error so the mobile app doesn't freeze or show "Connection Error".
+    // === THE FIX: ISOLATED NOTIFICATION VAULT (WAKE UP PASSENGER OR DRIVER OVER TIKTOK/YOUTUBE) ===
     try {
         const io = req.app.get('io');
         if (io) {
             if (status === 'cancelled') {
                 io.emit('ride_cancelled', { bookingId: updatedBooking._id, reason: cancelReason || "Cancelled by User" });
             } else if (status === 'accepted') {
-                io.emit('ride_accepted', updatedBooking);
+                io.emit('ride_accepted', { ...updatedBooking.toObject(), bookingId: String(updatedBooking._id) });
             }
         }
 
-        // Silent Firebase Push Notification (Alert the driver if passenger cancels)
+        // 1. Alert Passenger via FCM Push when Driver Accepts Ride (Wakes phone over TikTok/YouTube)
+        if (status === 'accepted' && updatedBooking.passengerId) {
+            const passenger = await User.findById(updatedBooking.passengerId);
+            if (passenger && passenger.fcmToken) {
+                await admin.messaging().send({
+                    token: passenger.fcmToken,
+                    notification: {
+                        title: '🛺 Driver Found!',
+                        body: `${req.body.driverName || 'A verified POSO driver'} (Body #${req.body.driverBodyNo || 'N/A'}) accepted your booking!`
+                    },
+                    android: {
+                        priority: 'high',
+                        notification: {
+                            sound: 'default',
+                            channel_id: 'passenger_ride_alerts',
+                            defaultVibrateTimings: true,
+                            visibility: 'public'
+                        }
+                    }
+                });
+            }
+        }
+
+        // 2. Alert Driver if Passenger Cancels
         if (status === 'cancelled' && updatedBooking.driverId && req.user?.role === 'passenger') {
             const driver = await User.findById(updatedBooking.driverId);
             if (driver && driver.fcmToken) {
                 await admin.messaging().send({
                     token: driver.fcmToken,
-                    notification: { title: '❌ Ride Canceled', body: 'The passenger has canceled the trip.' },
+                    notification: { title: '❌ Ride Cancelled', body: 'The passenger has cancelled the trip.' },
                     android: { priority: 'high' }
                 });
             }

@@ -43,6 +43,21 @@ const ticketSchema = new mongoose.Schema({
   // === THE FIX: AUDIT TRAIL MEMORY ===
   handledBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' }, // Tracks which Admin investigated/resolved it
 
+  // === THE FIX: RIGHT-TO-REPLY STATEMENT ===
+  driverExplanation: { type: String, default: "" },
+  driverExplanationSubmittedAt: { type: Date, default: null },
+
+  // === THE FIX: MEDIATED INVESTIGATION MESSENGER THREAD (WITH PHOTO ATTACHMENTS) ===
+  messages: [{
+    senderId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: false },
+    senderRole: { type: String, enum: ['passenger', 'driver', 'admin', 'superadmin', 'dispatcher', 'secretary'], required: true },
+    senderName: { type: String, required: true },
+    targetChannel: { type: String, enum: ['driver', 'passenger'], required: true },
+    message: { type: String, default: "" },
+    attachmentUrl: { type: String, default: "" },
+    createdAt: { type: Date, default: Date.now }
+  }]
+
 }, { timestamps: true });
 
 module.exports = mongoose.model('Ticket', ticketSchema);

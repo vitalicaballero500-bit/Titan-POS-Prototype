@@ -53,34 +53,67 @@ app.use(cors({
     credentials: true 
 }));
 
-app.use(express.json());
+// 1. Payload Size Cap (Prevents Memory Exhaustion / DoS Payload Bombs)
+app.disable('x-powered-by');
+app.use(express.json({ limit: '10mb' }));
+
+// 2. Enterprise HTTP Security Headers (Anti-Clickjacking, Anti-MIME Sniffing, HSTS)
+app.use((req, res, next) => {
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-XSS-Protection', '1; mode=block');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'geolocation=(self), camera=(self), microphone=()');
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    next();
+});
+
+// 3. Recursive Zero-Dependency NoSQL Injection Sanitizer (Blocks Kali Linux $gt / $ne / $where Payloads)
+const sanitizeNoSQL = (obj) => {
+    if (!obj || typeof obj !== 'object') return obj;
+    for (const key of Object.keys(obj)) {
+        if (key.startsWith('$') || key.includes('.')) {
+            console.warn(`🛡️ SECURITY BLOCKED NoSQL Injection Key: ${key}`);
+            delete obj[key];
+        } else if (typeof obj[key] === 'object') {
+            sanitizeNoSQL(obj[key]);
+        }
+    }
+    return obj;
+};
+
+app.use((req, res, next) => {
+    if (req.body) sanitizeNoSQL(req.body);
+    if (req.query) sanitizeNoSQL(req.query);
+    if (req.params) sanitizeNoSQL(req.params);
+    next();
+});
 
 // === THE FIX: OPERATION IRON DOME (DDoS & Brute Force Shields) ===
 
-// 1. Global API Shield (Prevents basic spam and Layer 7 DDoS)
+// 4. Global API Shield (Prevents Layer 7 DDoS while allowing smooth live polling)
 const globalLimiter = rateLimit({
-    windowMs: 15 * 60 * 1000, // 15 minutes
-    max: 500, // Limit each IP to 500 general requests per window
+    windowMs: 15 * 60 * 1000,
+    max: 1200,
+    standardHeaders: true,
+    legacyHeaders: false,
     message: { error: "Network traffic anomaly detected. Temporary firewall active." }
 });
 app.use('/api/', globalLimiter);
 
-// 2. Strict Auth Shield (Prevents Brute Force & Nodemailer Exhaustion)
-const authLimiter = rateLimit({
-    windowMs: 15 * 60 * 1000, 
-    max: 5000, // Disarmed for Panel Defense
-    message: { error: "SECURITY LOCKDOWN: Too many authentication attempts." }
+// 5. Armed Brute-Force Login Shield (Blocks Kali Linux Hydra / Burp Intruder on Login Routes)
+const loginBruteForceLimiter = rateLimit({
+    windowMs: 10 * 60 * 1000, // 10 minutes
+    max: 15, // Max 15 login attempts per IP in 10 minutes
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: "SECURITY LOCKDOWN: Too many failed login attempts. Please wait 10 minutes." }
 });
 
-// === THE FIX: INTELLIGENT FIREWALL BYPASS ===
-// Apply strict shield ONLY to sensitive auth routes, BUT allow the public fare-matrix!
-app.use('/api/auth/', (req, res, next) => {
-    if (req.path === '/fare-matrix') {
-        return next(); // Bypass the ban! Let them read the public fares.
-    }
-    return authLimiter(req, res, next); // Shield everything else!
-});
-app.use('/api/admin/forgot-password', authLimiter);
+app.use('/api/auth/admin-login', loginBruteForceLimiter);
+app.use('/api/auth/login', loginBruteForceLimiter);
+app.use('/api/auth/forgot-password', loginBruteForceLimiter);
+app.use('/api/admin/forgot-password', loginBruteForceLimiter);
 
 // API Traffic Logger
 app.use((req, res, next) => {
@@ -338,8 +371,52 @@ io.on('connection', (socket) => {
       io.to('drivers').emit('passenger_cancelled', data);
   });
 
-  socket.on('join_chat', (data) => socket.join(data.bookingId));
-  socket.on('send_message', (data) => io.to(data.bookingId).emit('receive_message', data));
+// === BLEEDING-EDGE RIDE PRESENCE & CHAT PERSISTENCE VAULT ===
+  if (!global.rideChatVault) global.rideChatVault = {};
+
+  socket.on('join_chat', (data) => {
+      if (!data || !data.bookingId) return;
+      const bId = String(data.bookingId);
+      socket.join(bId);
+      socket.activeBookingId = bId;
+      if (data.role) socket.bookingRole = data.role;
+
+      // 1. Hydrate existing chat messages if app was closed/reopened
+      if (global.rideChatVault[bId] && global.rideChatVault[bId].length > 0) {
+          socket.emit('chat_history', global.rideChatVault[bId]);
+      }
+
+      // 2. Notify the other party (Driver or Passenger) that this device is ONLINE
+      if (data.role) {
+          socket.to(bId).emit('participant_presence', {
+              bookingId: bId,
+              role: data.role,
+              status: 'online',
+              timestamp: Date.now()
+          });
+      }
+  });
+
+  socket.on('ride_heartbeat', (data) => {
+      if (!data || !data.bookingId) return;
+      const bId = String(data.bookingId);
+      socket.activeBookingId = bId;
+      if (data.role) socket.bookingRole = data.role;
+      socket.to(bId).emit('participant_presence', {
+          bookingId: bId,
+          role: data.role,
+          status: 'online',
+          timestamp: Date.now()
+      });
+  });
+
+  socket.on('send_message', (data) => {
+      if (!data || !data.bookingId) return;
+      const bId = String(data.bookingId);
+      if (!global.rideChatVault[bId]) global.rideChatVault[bId] = [];
+      global.rideChatVault[bId].push(data);
+      io.to(bId).emit('receive_message', data);
+  });
   
   socket.on('driver_location_update', (data) => {
       socket.driverId = data.driverId; 
@@ -347,11 +424,27 @@ io.on('connection', (socket) => {
   });
   
   socket.on('driver_arrived', (data) => io.emit('driver_arrived', data));
-  socket.on('trip_completed', (data) => io.emit('trip_completed', data)); 
+  socket.on('ride_in_transit', (data) => io.emit('ride_in_transit', data));
+  socket.on('trip_completed', (data) => {
+      if (data?.bookingId && global.rideChatVault?.[data.bookingId]) {
+          delete global.rideChatVault[data.bookingId];
+      }
+      io.emit('trip_completed', data);
+  }); 
 
-  // === THE FIX: THE GHOST SOCKET PURGE ===
-  socket.on('disconnect', async () => {
-    console.log(`❌ Device ${socket.id} disconnected`);
+  // === THE FIX: THE GHOST SOCKET PURGE & PASSENGER/DRIVER SIGNAL DROP ALERT ===
+  socket.on('disconnect', async () => {
+    console.log(`❌ Device ${socket.id} disconnected`);
+
+    // Alert the active ride partner if Passenger or Driver lost Wi-Fi / closed app
+    if (socket.activeBookingId && socket.bookingRole) {
+        io.to(socket.activeBookingId).emit('participant_presence', {
+            bookingId: socket.activeBookingId,
+            role: socket.bookingRole,
+            status: 'offline',
+            timestamp: Date.now()
+        });
+    }
     
     // 1. Clean terminal queues
     for (const terminal in terminalQueues) {

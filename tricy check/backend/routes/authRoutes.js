@@ -55,35 +55,66 @@ router.post('/register', async (req, res) => {
     const existingUser = await User.findOne({ phone });
     if (existingUser) return res.status(400).json({ error: "Phone number already exists" });
 
+    if (email && email.trim() !== "") {
+      const cleanEmail = email.trim().toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const existingEmail = await User.findOne({ email: { $regex: new RegExp(`^${cleanEmail}$`, 'i') } });
+      if (existingEmail) return res.status(400).json({ error: "Email address is already registered." });
+    }
+
     const salt = await bcrypt.genSalt(10);
     const hashedPassword = await bcrypt.hash(password, salt);
 
-    const user = new User({ firstName, lastName, email, phone, password: hashedPassword, role });
+    const user = new User({ firstName, lastName, email: email?.trim().toLowerCase(), phone, password: hashedPassword, role });
     await user.save();
+
+    const io = req.app.get('io');
+    if (io) io.emit('users_updated');
+
     res.status(201).json({ message: "User created successfully" });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
 
-// 2. LOGIN (The Bouncer)
+// === HELPER: AUTO-UNLOCK EXPIRED DRIVER & PASSENGER SUSPENSIONS ===
+const checkAndClearExpiredSuspension = async (user) => {
+  if (
+    (user.driverStatus === 'Suspended' || user.status === 'Suspended') &&
+    user.status !== 'Banned' &&
+    user.suspensionLiftDate &&
+    new Date() >= new Date(user.suspensionLiftDate)
+  ) {
+    user.status = 'Active';
+    if (user.role === 'driver') {
+      user.driverStatus = 'Offline';
+    }
+    user.suspensionLiftDate = null;
+    user.suspensionReason = "";
+    user.notifications.push({
+      title: "Suspension Timer Completed",
+      message: user.role === 'driver'
+        ? "Your temporary suspension period has ended. Your Booking Radar is now unlocked."
+        : "Your temporary suspension period has ended. Your ride booking access is now restored.",
+      type: "success"
+    });
+    await user.save();
+  }
+};
+
+// 2. LOGIN (Allows Suspended/Banned Passengers & Drivers Inside to View Lockout Modal & POSO Inbox)
 router.post('/login', async (req, res) => {
   const { phone, password } = req.body;
   try {
     const user = await User.findOne({ phone });
     if (!user) return res.status(400).json({ error: "User not found" });
 
-    if (user.status === 'Banned') {
-        return res.status(403).json({ error: "Account Banned: Access restricted by POSO Admin." });
-    }
-    if (user.status === 'Suspended') {
-        return res.status(403).json({ error: "Account Suspended: Contact POSO for investigation." });
-    }
+    // Auto-clear expired temporary suspensions before checking status
+    await checkAndClearExpiredSuspension(user);
 
     const isMatch = await bcrypt.compare(password, user.password);
     if (!isMatch) return res.status(400).json({ error: "Invalid password" });
     
-    const token = jwt.sign({ id: user._id, role: user.role }, JWT_SECRET, { expiresIn: '1h' });
+    const token = jwt.sign({ id: user._id, role: user.role }, JWT_SECRET, { expiresIn: '12h' });
 
     res.json({ 
       token, 
@@ -94,15 +125,33 @@ router.post('/login', async (req, res) => {
         email: user.email,
         phone: user.phone,
         role: user.role,
+        status: user.status || 'Active',
+        offenseCount: user.offenseCount || 0,
+        offenseTier: user.offenseTier || '',
         savedPlaces: user.savedPlaces || [],
         bodyNo: user.bodyNo || '',
         plateNo: user.plateNo || '',
+        licenseNo: user.licenseNo || '',
+        rejectionReason: user.rejectionReason || '',
+        suspensionReason: user.suspensionReason || '',
+        suspensionLiftDate: user.suspensionLiftDate || null,
         driverStatus: user.driverStatus || 'Pending',
         homeToda: user.homeToda || 'Unassigned',
         profilePic: user.profilePic || '',
+        licensePic: user.licensePic || '',
+        orPic: user.orPic || user.orcrPic || '',
+        crPic: user.crPic || user.orcrPic || '',
+        orcrPic: user.orcrPic || '',
+        franchisePic: user.franchisePic || '',
         licenseExpiry: user.licenseExpiry,
         orCrExpiry: user.orCrExpiry,
         franchisePermitExpiry: user.franchisePermitExpiry,
+        renewalStatus: user.renewalStatus || 'None',
+        renewalRejectionReason: user.renewalRejectionReason || '',
+        pendingRenewal: user.pendingRenewal || null,
+        lastRenewedByName: user.lastRenewedByName || '',
+        lastRenewedByRole: user.lastRenewedByRole || '',
+        lastRenewedAt: user.lastRenewedAt || null,
         requiresPasswordChange: user.requiresPasswordChange || false 
       } 
     });
@@ -179,6 +228,7 @@ router.post('/admin-login', async (req, res) => {
       user: { 
           id: user._id, 
           username: user.username, 
+          email: user.email || '',
           role: user.role, 
           firstName: user.firstName, 
           lastName: user.lastName,
@@ -220,19 +270,27 @@ router.put('/:id/places/:placeId', async (req, res) => {
   }
 });
 
-// 8. VERIFY MULTI-FACE STREET-HAIL DRIVER
+// 8. VERIFY STREET-HAIL DRIVER (STRICTLY APPROVED & ACTIVE FLEET ONLY)
 router.get('/verify-driver', async (req, res) => {
   const { query } = req.query;
   try {
-    if (!query) return res.status(400).json({ error: "Please enter a Body Number or Plate Number." });
+    if (!query || !query.trim()) {
+      return res.status(400).json({ error: "Please enter a Body Number or Plate Number." });
+    }
+
+    const cleanQuery = query.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     
     const drivers = await User.find({
       role: 'driver',
-      $or: [ { bodyNo: query }, { plateNo: { $regex: new RegExp(`^${query}$`, 'i') } } ]
+      status: 'Active',
+      driverStatus: { $in: ['Active', 'Offline'] },$or: [
+        { bodyNo: { $regex: new RegExp(`^${cleanQuery}$`, 'i') } },
+        { plateNo: { $regex: new RegExp(`^${cleanQuery}$`, 'i') } }
+      ]
     });
 
     if (!drivers || drivers.length === 0) {
-        return res.status(404).json({ error: "This tricycle is NOT registered in the POSO database." });
+        return res.status(404).json({ error: "This tricycle is NOT an approved or active unit in the POSO database." });
     }
 
     const publicProfiles = drivers.map(driver => ({
@@ -266,11 +324,32 @@ router.get('/me', async (req, res) => {
     const user = await User.findById(decoded.id).select('-password');
     if (!user) return res.status(404).json({ error: "User not found" });
 
+    // Auto-clear expired temporary driver or passenger suspensions on refresh
+    await checkAndClearExpiredSuspension(user);
+
     res.json({
       id: user._id, firstName: user.firstName, lastName: user.lastName, email: user.email, phone: user.phone,
-      role: user.role, savedPlaces: user.savedPlaces || [], bodyNo: user.bodyNo || '', plateNo: user.plateNo || '',
+      role: user.role, status: user.status || 'Active',
+      offenseCount: user.offenseCount || 0,
+      offenseTier: user.offenseTier || '',
+      savedPlaces: user.savedPlaces || [], bodyNo: user.bodyNo || '', plateNo: user.plateNo || '',
+      licenseNo: user.licenseNo || '',
+      rejectionReason: user.rejectionReason || '',
+      suspensionReason: user.suspensionReason || '',
+      suspensionLiftDate: user.suspensionLiftDate || null,
       driverStatus: user.driverStatus || 'Pending', homeToda: user.homeToda || 'Unassigned', profilePic: user.profilePic || '',
+      licensePic: user.licensePic || '',
+      orPic: user.orPic || user.orcrPic || '',
+      crPic: user.crPic || user.orcrPic || '',
+      orcrPic: user.orcrPic || '',
+      franchisePic: user.franchisePic || '',
       licenseExpiry: user.licenseExpiry, orCrExpiry: user.orCrExpiry, franchisePermitExpiry: user.franchisePermitExpiry,
+      renewalStatus: user.renewalStatus || 'None',
+      renewalRejectionReason: user.renewalRejectionReason || '',
+      pendingRenewal: user.pendingRenewal || null,
+      lastRenewedByName: user.lastRenewedByName || '',
+      lastRenewedByRole: user.lastRenewedByRole || '',
+      lastRenewedAt: user.lastRenewedAt || null,
       requiresPasswordChange: user.requiresPasswordChange || false
     });
   } catch (error) {
@@ -307,11 +386,13 @@ router.post('/request-otp', otpLimiter, async (req, res) => {
   try {
     const existingUser = await User.findOne({ phone });
     if (existingUser) {
-        // THE FIX: "Sneaky Re-Registration" Identity Conflict Patch
-        if (existingUser.role === 'driver' && existingUser.driverStatus === 'Pending') {
-            return res.status(409).json({ error: "Identity Conflict ⚠️: This mobile number is legally bound to a pending POSO Driver application. Please use a different number to register as a passenger, or wait for POSO clearance." });
+        // === THE FIX: ALLOW PENDING & REJECTED DRIVERS TO REQUEST OTP TO ACCESS VAULT / RESUBMIT ===
+        const isUnapprovedDriver = existingUser.role === 'driver' && 
+            (existingUser.driverStatus === 'Pending' || existingUser.driverStatus === 'Rejected');
+            
+        if (!isUnapprovedDriver) {
+            return res.status(400).json({ error: "Phone number already registered. Please go back and Login." });
         }
-        return res.status(400).json({ error: "Phone number already registered. Please go back and Login." });
     }
 
     // 1. Generate a real, random 6-digit OTP
@@ -353,14 +434,12 @@ router.post('/verify-otp', async (req, res) => {
     otpVault.delete(referenceId);
     console.log(`\n🎓 --- ACADEMIC UAT VERIFIED FOR: ${referenceId} ---`);
     
-    // === THE FIX: THE REINSTALL TRAP (OTP-ONLY VAULT ACCESS) ===
-    // Look up if this phone number belongs to a pending or rejected driver
+    // === THE FIX: THE REINSTALL & REJECTION TRAP (OTP-ONLY VAULT ACCESS) ===
     const existingDriver = await User.findOne({ phone: referenceId || req.body.phone, role: 'driver' });
     
     if (existingDriver && (existingDriver.driverStatus === 'Pending' || existingDriver.driverStatus === 'Rejected')) {
-        console.log(`🔒 REINSTALL TRAP ENGAGED: Routing ${existingDriver.phone} back to Vault/Wizard.`);
+        console.log(`🔒 REINSTALL/REJECTED TRAP ENGAGED: Routing ${existingDriver.phone} back to Vault/Wizard.`);
         
-        // Generate a fresh JWT so the mobile app can access the read-only vault or fetch rejection reason
         const token = jwt.sign({ id: existingDriver._id, role: existingDriver.role }, JWT_SECRET, { expiresIn: '24h' });
         
         return res.json({ 
@@ -371,10 +450,16 @@ router.post('/verify-otp', async (req, res) => {
                 id: existingDriver._id,
                 firstName: existingDriver.firstName,
                 lastName: existingDriver.lastName,
+                email: existingDriver.email,
                 phone: existingDriver.phone,
                 role: existingDriver.role,
                 driverStatus: existingDriver.driverStatus,
                 rejectionReason: existingDriver.rejectionReason,
+                bodyNo: existingDriver.bodyNo,
+                plateNo: existingDriver.plateNo,
+                licenseNo: existingDriver.licenseNo,
+                address: existingDriver.address,
+                tricycleColor: existingDriver.tricycleColor,
                 profilePic: existingDriver.profilePic
             }
         });
@@ -387,16 +472,20 @@ router.post('/verify-otp', async (req, res) => {
   }
 });
 
-// === 12.5 THE GCASH-STYLE DRIVER ONBOARDING WIZARD ===
+// === 12.5 THE GCASH-STYLE DRIVER ONBOARDING WIZARD (DUAL OR + CR UPLOADS) ===
 const driverUploads = upload.fields([
-    { name: 'profilePic', maxCount: 1 }, { name: 'licensePic', maxCount: 1 },
-    { name: 'orcrPic', maxCount: 1 }, { name: 'franchisePic', maxCount: 1 }
+    { name: 'profilePic', maxCount: 1 }, 
+    { name: 'licensePic', maxCount: 1 },
+    { name: 'orPic', maxCount: 1 }, 
+    { name: 'crPic', maxCount: 1 },
+    { name: 'orcrPic', maxCount: 1 }, 
+    { name: 'franchisePic', maxCount: 1 }
 ]);
 
 router.post('/driver-onboard', driverUploads, async (req, res) => {
   try {
     const { 
-      firstName, lastName, phone, bodyNo, plateNo, 
+      firstName, lastName, phone, bodyNo, plateNo, licenseNo,
       licenseExpiry, orCrExpiry, franchisePermitExpiry,
       email, address, emergencyContactName, emergencyContactPhone, tricycleColor, bloodType
     } = req.body;
@@ -404,24 +493,63 @@ router.post('/driver-onboard', driverUploads, async (req, res) => {
     // 1. Strict Phone Identity Validation
     const existingUser = await User.findOne({ phone });
     if (existingUser) {
-        // If they were rejected previously, we will UPDATE their existing record instead of crashing
         if (existingUser.driverStatus !== 'Rejected' && existingUser.driverStatus !== 'Pending') {
             return res.status(409).json({ error: "This mobile number is already registered to an active account." });
         }
     }
 
-    // 2. Format Email
-    const finalEmail = (email && email.trim() !== "") ? email.trim() : undefined;
+    // 2. Format & Check Unique Email
+    const finalEmail = (email && email.trim() !== "") ? email.trim().toLowerCase() : undefined;
     if (finalEmail) {
-       const existingEmail = await User.findOne({ email: finalEmail, _id: { $ne: existingUser?._id } });
-       if (existingEmail) return res.status(400).json({ error: "This email is already registered to another user." });
+       const existingEmail = await User.findOne({ 
+         email: { $regex: new RegExp(`^${finalEmail.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') }, 
+         _id: { $ne: existingUser?._id } 
+       });
+       if (existingEmail) return res.status(409).json({ error: "This email address is already registered to another user." });
     }
 
-    // 3. Extract Cloudinary URLs
-    let profilePic = '', licensePic = '', orcrPic = '', franchisePic = '';
+    // 2.5. STRICT UNIQUENESS GATE FOR LICENSE NO., PLATE NO., AND BODY NO.
+    const cleanLicense = (licenseNo || "").trim().toUpperCase();
+    const cleanPlate = (plateNo || "").trim().toUpperCase();
+    const cleanBody = (bodyNo || "").trim().toUpperCase();
+
+    if (cleanLicense) {
+      const dupLicense = await User.findOne({
+        _id: { $ne: existingUser?._id },
+        licenseNo: { $regex: new RegExp(`^${cleanLicense.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') }
+      });
+      if (dupLicense) {
+        return res.status(409).json({ error: `LTO Driver's License No. "${cleanLicense}" is already registered in the POSO database.` });
+      }
+    }
+
+    if (cleanPlate) {
+      const dupPlate = await User.findOne({
+        _id: { $ne: existingUser?._id },
+        plateNo: { $regex: new RegExp(`^${cleanPlate.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') }
+      });
+      if (dupPlate) {
+        return res.status(409).json({ error: `Tricycle Plate / MV File No. "${cleanPlate}" is already registered to another unit.` });
+      }
+    }
+
+    if (cleanBody) {
+      const dupBody = await User.findOne({
+        _id: { $ne: existingUser?._id },
+        bodyNo: { $regex: new RegExp(`^${cleanBody.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') }
+      });
+      if (dupBody) {
+        return res.status(409).json({ error: `Franchise Body No. "${cleanBody}" is already assigned to another registered driver.` });
+      }
+    }
+
+    // 3. Extract Cloudinary URLs (Separate OR and CR + legacy fallback)
+    let profilePic = '', licensePic = '', orPic = '', crPic = '', orcrPic = '', franchisePic = '';
     if (req.files) {
       if (req.files['profilePic']) profilePic = req.files['profilePic'][0].path;
       if (req.files['licensePic']) licensePic = req.files['licensePic'][0].path;
+      if (req.files['orPic']) orPic = req.files['orPic'][0].path;
+      if (req.files['crPic']) crPic = req.files['crPic'][0].path;
       if (req.files['orcrPic']) orcrPic = req.files['orcrPic'][0].path;
       if (req.files['franchisePic']) franchisePic = req.files['franchisePic'][0].path;
     }
@@ -430,13 +558,14 @@ router.post('/driver-onboard', driverUploads, async (req, res) => {
     const crypto = require('crypto');
     const impossiblePassword = await bcrypt.hash(crypto.randomBytes(32).toString('hex'), 10);
 
-    // 5. Update if Rejected, otherwise Create New
-    if (existingUser && existingUser.driverStatus === 'Rejected') {
+    // 5. Update if Rejected or Pending resubmission, otherwise Create New
+    if (existingUser && (existingUser.driverStatus === 'Rejected' || existingUser.driverStatus === 'Pending')) {
         existingUser.firstName = firstName;
         existingUser.lastName = lastName;
         existingUser.email = finalEmail;
         existingUser.bodyNo = bodyNo;
         existingUser.plateNo = plateNo;
+        existingUser.licenseNo = licenseNo || existingUser.licenseNo;
         existingUser.licenseExpiry = licenseExpiry;
         existingUser.orCrExpiry = orCrExpiry;
         existingUser.franchisePermitExpiry = franchisePermitExpiry;
@@ -450,7 +579,9 @@ router.post('/driver-onboard', driverUploads, async (req, res) => {
         
         if (profilePic) existingUser.profilePic = profilePic;
         if (licensePic) existingUser.licensePic = licensePic;
-        if (orcrPic) existingUser.orcrPic = orcrPic;
+        if (orPic) existingUser.orPic = orPic;
+        if (crPic) existingUser.crPic = crPic;
+        if (orcrPic || orPic) existingUser.orcrPic = orcrPic || orPic;
         if (franchisePic) existingUser.franchisePic = franchisePic;
 
         await existingUser.save();
@@ -461,10 +592,10 @@ router.post('/driver-onboard', driverUploads, async (req, res) => {
         const newDriver = new User({
           role: 'driver',
           firstName, lastName, phone, username: phone, email: finalEmail, password: impossiblePassword,
-          bodyNo, plateNo, driverStatus: 'Pending', status: 'Active',
+          bodyNo, plateNo, licenseNo, driverStatus: 'Pending', status: 'Active',
           licenseExpiry, orCrExpiry, franchisePermitExpiry,
           address, emergencyContactName, emergencyContactPhone, tricycleColor, bloodType,
-          profilePic, licensePic, orcrPic, franchisePic
+          profilePic, licensePic, orPic, crPic, orcrPic: orcrPic || orPic, franchisePic
         });
 
         await newDriver.save();
@@ -622,11 +753,14 @@ router.post('/forgot-password/reset', async (req, res) => {
   }
 });
 
-// === 15. THE GLOBAL OFFLINE VAULT ===
+// === 15. THE GLOBAL OFFLINE VAULT (APPROVED DRIVERS ONLY) ===
 router.get('/global-offline-vault', async (req, res) => {
   try {
-    const activeDrivers = await User.find({ role: 'driver', status: 'Active' })
-      .select('firstName lastName bodyNo plateNo driverStatus profilePic homeToda');
+    const activeDrivers = await User.find({ 
+      role: 'driver', 
+      status: 'Active',
+      driverStatus: { $in: ['Active', 'Offline'] }
+    }).select('firstName lastName bodyNo plateNo driverStatus profilePic homeToda');
     res.json(activeDrivers);
   } catch (error) {
     res.status(500).json({ error: "Failed to fetch global vault." });
@@ -644,7 +778,15 @@ router.get('/fare-matrix', async (req, res) => {
   }
 });
 
-// === 17. THE IGNITION SWITCH ===
+// Helper: Returns true ONLY starting the day AFTER the expiration date (00:00:00 next day)
+const isExpiredNextDay = (dateVal) => {
+  if (!dateVal) return false;
+  const d = new Date(dateVal);
+  const endOfExpDay = new Date(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), 23, 59, 59, 999);
+  return new Date() > endOfExpDay;
+};
+
+// === 17. THE IGNITION SWITCH (WITH NEXT-DAY EXPIRATION LOCKOUT) ===
 router.put('/status', async (req, res) => {
   try {
     const { driverId, driverStatus } = req.body;
@@ -653,6 +795,32 @@ router.put('/status', async (req, res) => {
     if (driverStatus === 'Active') {
         const currentDriver = await User.findById(driverId);
         if (!currentDriver) return res.status(404).json({ error: "Driver not found" });
+
+        // Auto-unlock if temporary suspension timer has expired
+        await checkAndClearExpiredSuspension(currentDriver);
+
+        // === NEXT-DAY DOCUMENT EXPIRATION LOCKOUT ===
+        const expiredDocs = [];
+        if (isExpiredNextDay(currentDriver.licenseExpiry)) expiredDocs.push("Driver's License");
+        if (isExpiredNextDay(currentDriver.orCrExpiry)) expiredDocs.push("Tricycle OR/CR");
+        if (isExpiredNextDay(currentDriver.franchisePermitExpiry)) expiredDocs.push("MTOP Franchise Permit");
+
+        if (expiredDocs.length > 0) {
+            return res.status(403).json({
+                error: `DISPATCH LOCKED: Your ${expiredDocs.join(', ')} expired. Please upload your renewed document in your Driver Profile for POSO verification.`
+            });
+        }
+
+        // === THE FIX: TRIBUNAL SUSPENSION & BAN IGNITION LOCK ===
+        if (currentDriver.driverStatus === 'Suspended' || currentDriver.status === 'Suspended' || currentDriver.status === 'Banned') {
+            const isPerm = currentDriver.status === 'Banned';
+            const liftText = (!isPerm && currentDriver.suspensionLiftDate)
+                ? new Date(currentDriver.suspensionLiftDate).toLocaleString('en-PH', { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' })
+                : 'Indefinite (Permanent Ban)';
+            return res.status(403).json({ 
+                error: `DISPATCH SUSPENDED: Your account is locked by POSO.\n\nReason: "${currentDriver.suspensionReason || 'Administrative Violation'}"\nUnlock Schedule: ${liftText}` 
+            });
+        }
 
         // === THE FIX: HACKER IGNITION BYPASS SHIELD ===
         if (currentDriver.driverStatus === 'Pending' || currentDriver.driverStatus === 'Rejected') {
@@ -709,6 +877,54 @@ router.put('/update-fcm-token', async (req, res) => {
   } catch (err) {
     console.error("Token Save Error:", err);
     res.status(500).json({ error: err.message });
+  }
+});
+
+// === 19. LIVE MID-SIGNUP CREDENTIAL AVAILABILITY CHECKER (STEP-BY-STEP WIZARD GUARD) ===
+router.post('/check-availability', async (req, res) => {
+  try {
+    const { field, value, phone } = req.body;
+    if (!field || !value || !String(value).trim()) {
+      return res.json({ available: true });
+    }
+
+    const allowedFields = ['email', 'licenseNo', 'plateNo', 'bodyNo'];
+    if (!allowedFields.includes(field)) {
+      return res.status(400).json({ error: "Invalid validation field." });
+    }
+
+    // If a rejected/pending applicant is resubmitting with their own phone, exclude their own draft record
+    let excludeId = null;
+    if (phone) {
+      const existingDraft = await User.findOne({ phone: String(phone).trim() });
+      if (existingDraft && (existingDraft.driverStatus === 'Pending' || existingDraft.driverStatus === 'Rejected')) {
+        excludeId = existingDraft._id;
+      }
+    }
+
+    const cleanVal = String(value).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const query = {
+      [field]: { $regex: new RegExp(`^${cleanVal}$`, 'i') }
+    };
+    if (excludeId) {
+      query._id = { $ne: excludeId };
+    }
+
+    const duplicate = await User.findOne(query).select('role firstName lastName bodyNo');
+    if (duplicate) {
+      const labels = {
+        email: `Email address "${value.trim()}" is already registered to an existing ${duplicate.role} account.`,
+        licenseNo: `LTO Driver's License No. "${value.trim().toUpperCase()}" is already registered in the POSO database.`,
+        plateNo: `Tricycle Plate / MV File No. "${value.trim().toUpperCase()}" is already registered to another unit.`,
+        bodyNo: `Franchise Body No. "${value.trim().toUpperCase()}" is already assigned to another registered driver.`
+      };
+      return res.status(409).json({ available: false, error: labels[field] });
+    }
+
+    return res.json({ available: true });
+  } catch (error) {
+    console.error("Availability Check Error:", error);
+    return res.status(500).json({ error: "Could not verify credential availability." });
   }
 });
 

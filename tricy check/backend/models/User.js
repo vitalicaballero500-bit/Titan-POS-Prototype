@@ -12,6 +12,8 @@ const NotificationSchema = new mongoose.Schema({
   message: { type: String, required: true },
   type: { type: String, default: 'info' }, 
   isRead: { type: Boolean, default: false },
+  ticketId: { type: mongoose.Schema.Types.ObjectId, ref: 'Ticket', default: null },
+  targetChannel: { type: String, enum: ['driver', 'passenger', 'system'], default: 'system' },
   createdAt: { type: Date, default: Date.now }
 });
 
@@ -34,6 +36,8 @@ const UserSchema = new mongoose.Schema({
 
   profilePic: { type: String, default: "" },      
   licensePic: { type: String, default: "" },      
+  orPic: { type: String, default: "" },           
+  crPic: { type: String, default: "" },           
   orcrPic: { type: String, default: "" },         
   franchisePic: { type: String, default: "" },    
   
@@ -70,16 +74,41 @@ const UserSchema = new mongoose.Schema({
   // === THE FIX: INJECTED 'Rejected' TO PREVENT ZOMBIE CRASH ===
   driverStatus: { type: String, enum: ['Pending', 'Active', 'Offline', 'Suspended', 'Rejected'], default: 'Pending' },
   
-  // === THE FIX: TRIBUNAL SUSPENSION ENGINE FIELDS ===
+  // === THE FIX: TRIBUNAL SUSPENSION & PROGRESSIVE OFFENSE ENGINE FIELDS ===
+  offenseCount: { type: Number, default: 0 },
+  offenseTier: { type: String, default: "" },
   suspensionLiftDate: { type: Date, default: null },
   suspensionReason: { type: String, default: "" },
   
   // === THE FIX: PURGED RENTER/TODA FIELDS & ADDED REJECTION REASON ===
   rejectionReason: { type: String, default: "" },     
   
+  // === THE FIX: ADDED MISSING LICENSE NUMBER FIELD ===
+  licenseNo: { type: String, default: "" },
   licenseExpiry: { type: Date },
   orCrExpiry: { type: Date },
   franchisePermitExpiry: { type: Date },
+
+  // === DOCUMENT RENEWAL VAULT & OFFICER AUDIT TRACKING ===
+  renewalStatus: { type: String, enum: ['None', 'Pending', 'Approved', 'Rejected'], default: 'None' },
+  renewalRejectionReason: { type: String, default: "" },
+  pendingRenewal: {
+    licenseNo: { type: String, default: "" },
+    licenseExpiry: { type: Date, default: null },
+    licensePic: { type: String, default: "" },
+    plateNo: { type: String, default: "" },
+    orCrExpiry: { type: Date, default: null },
+    orPic: { type: String, default: "" },
+    crPic: { type: String, default: "" },
+    bodyNo: { type: String, default: "" },
+    franchisePermitExpiry: { type: Date, default: null },
+    franchisePic: { type: String, default: "" },
+    submittedAt: { type: Date, default: null }
+  },
+  lastRenewedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+  lastRenewedByName: { type: String, default: "" },
+  lastRenewedByRole: { type: String, default: "" },
+  lastRenewedAt: { type: Date, default: null },
   
   requiresPasswordChange: { type: Boolean, default: false }, 
   // === THE FIX: MAGIC LINK CRYPTO VAULT ===
