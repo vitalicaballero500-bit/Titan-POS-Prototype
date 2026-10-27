@@ -50,47 +50,38 @@ function BookingConfirmScreen() {
   const [computedPrice, setComputedPrice] = useState(price || 50);
 
   useEffect(() => {
+    const computePakyawFare = (matrix) => {
+      if (!pickupLat || !pickupLng || !dropoffLat || !dropoffLng) return;
+      const distKm = calculateDistance(pickupLat, pickupLng, dropoffLat, dropoffLng);
+      const pakyawCapacity = 4; // 4-Seat Special Trip Charter
+      const appliedBase = (Number(matrix.baseFare) || 20) * pakyawCapacity;
+      const appliedPerKm = (Number(matrix.perKmRate) || 1) * pakyawCapacity;
+
+      let newFare = appliedBase;
+      if (distKm > 1) {
+        const excessDistance = Math.ceil(distKm - 1);
+        newFare = appliedBase + (excessDistance * appliedPerKm);
+      }
+      setComputedPrice(Math.floor(newFare));
+    };
+
     const fetchLiveMatrix = async () => {
-        try {
-            const res = await axios.get(`https://tricycheck-api.onrender.com/api/auth/fare-matrix?timestamp=${new Date().getTime()}`);
-            if (res.data) {
-                const matrix = { baseFare: res.data.baseFare || 15, perKmRate: res.data.perKmRate || 1.5 };
-                setFareMatrix(matrix);
-                localStorage.setItem('fareMatrixCache', JSON.stringify(matrix));
-                
-                // Calculate distance and fare immediately
-                if (pickupLat && pickupLng && dropoffLat && dropoffLng) {
-                    const distKm = calculateDistance(pickupLat, pickupLng, dropoffLat, dropoffLng);
-                    const pakyawCapacity = 4;
-                    const appliedBase = matrix.baseFare * pakyawCapacity;
-                    
-                    let newFare = appliedBase;
-                    if (distKm > 1) {
-                        const excessDistance = Math.ceil(distKm - 1);
-                        newFare = appliedBase + (excessDistance * matrix.perKmRate);
-                    }
-                    setComputedPrice(Math.floor(newFare));
-                }
-            }
-        } catch (error) { 
-            const oldCache = localStorage.getItem('fareMatrixCache');
-            if (oldCache) {
-                const parsedCache = JSON.parse(oldCache);
-                setFareMatrix(parsedCache);
-                if (pickupLat && pickupLng && dropoffLat && dropoffLng) {
-                    const distKm = calculateDistance(pickupLat, pickupLng, dropoffLat, dropoffLng);
-                    const pakyawCapacity = 4;
-                    const appliedBase = parsedCache.baseFare * pakyawCapacity;
-                    
-                    let newFare = appliedBase;
-                    if (distKm > 1) {
-                        const excessDistance = Math.ceil(distKm - 1);
-                        newFare = appliedBase + (excessDistance * parsedCache.perKmRate);
-                    }
-                    setComputedPrice(Math.floor(newFare));
-                }
-            }
+      try {
+        const res = await axios.get(`https://tricycheck-api.onrender.com/api/auth/fare-matrix?timestamp=${new Date().getTime()}`);
+        if (res.data) {
+          const matrix = { baseFare: Number(res.data.baseFare) || 20, perKmRate: Number(res.data.perKmRate) || 1 };
+          setFareMatrix(matrix);
+          localStorage.setItem('fareMatrixCache', JSON.stringify(matrix));
+          computePakyawFare(matrix);
         }
+      } catch (error) { 
+        const oldCache = localStorage.getItem('fareMatrixCache');
+        if (oldCache) {
+          const parsedCache = JSON.parse(oldCache);
+          setFareMatrix(parsedCache);
+          computePakyawFare(parsedCache);
+        }
+      }
     };
     fetchLiveMatrix();
   }, [pickupLat, pickupLng, dropoffLat, dropoffLng]);
@@ -329,22 +320,50 @@ function BookingConfirmScreen() {
             </div>
         </div>
 
-        <div className="flex items-center justify-between mb-6 p-4 bg-emerald-50 rounded-xl border border-emerald-100 shrink-0">
-            <div className="flex items-center space-x-3">
-                <div className="bg-white p-2 rounded-lg shadow-sm text-angkasBlue"><IoCash className="text-xl" /></div>
-                <div>
-                    <p className="text-[10px] text-gray-400 font-bold uppercase">Total Fare</p>
-                    <p className="text-xl font-black text-angkasBlue">₱ {computedPrice}.00</p>
+        {(() => {
+          const rawDistKm = (pickupLat && dropoffLat)
+            ? calculateDistance(pickupLat, pickupLng, dropoffLat, dropoffLng)
+            : 1.0;
+          const exactMeters = Math.max(100, Math.round(rawDistKm * 1000));
+          const extraMeters = Math.max(0, exactMeters - 1000);
+          const tripDistKm = (exactMeters / 1000).toFixed(2);
+          const extraKm = rawDistKm > 1 ? Math.ceil(rawDistKm - 1) : 0;
+          const basePakyaw = (Number(fareMatrix.baseFare) || 20) * 4;
+          const perKmPakyaw = (Number(fareMatrix.perKmRate) || 1) * 4;
+          const extraFare = extraKm * perKmPakyaw;
+          const tripEtaMin = duration || Math.max(3, Math.ceil(rawDistKm * 3.5));
+
+          return (
+            <div className="mb-5 space-y-2 shrink-0">
+              <div className="grid grid-cols-3 gap-2.5">
+                <div className="bg-emerald-50 border border-emerald-200 p-3 rounded-2xl text-center shadow-sm">
+                  <p className="text-[9px] font-black text-emerald-700 uppercase tracking-widest">Total Fare</p>
+                  <p className="text-lg font-black text-angkasBlue mt-0.5">₱{computedPrice}.00</p>
+                  <p className="text-[9px] font-bold text-emerald-600">Base ₱{basePakyaw} + ₱{perKmPakyaw}/km</p>
                 </div>
-            </div>
-            <div className="flex items-center space-x-3">
-                 <div className="bg-white p-2 rounded-lg shadow-sm text-orange-500"><IoTime className="text-xl" /></div>
-                <div className="text-right">
-                    <p className="text-[10px] text-gray-400 font-bold uppercase">Est. Time</p>
-                    <p className="text-lg font-bold text-gray-900">{duration || "15"} min</p>
+                <div className="bg-slate-50 border border-slate-200 p-3 rounded-2xl text-center shadow-sm">
+                  <p className="text-[9px] font-black text-slate-400 uppercase tracking-widest">Exact Distance</p>
+                  <p className="text-base font-black text-slate-800 mt-0.5">{tripDistKm} km</p>
+                  <p className="text-[9px] font-bold text-emerald-600">{exactMeters.toLocaleString()} meters</p>
                 </div>
+                <div className="bg-slate-50 border border-slate-200 p-3 rounded-2xl text-center shadow-sm">
+                  <p className="text-[9px] font-black text-slate-400 uppercase tracking-widest">Est. Time</p>
+                  <p className="text-lg font-black text-slate-800 mt-0.5">~{tripEtaMin} min</p>
+                  <p className="text-[9px] font-bold text-emerald-600">Instant Dispatch</p>
+                </div>
+              </div>
+              <div className="bg-slate-900 text-white px-3.5 py-2 rounded-xl flex items-center justify-between text-[10px] font-bold">
+                <span>1st 1,000m: <b className="text-emerald-400">₱{basePakyaw}</b> (₱{fareMatrix.baseFare}×4)</span>
+                <span>•</span>
+                <span>
+                  {extraMeters > 0
+                    ? `Extra ${extraMeters.toLocaleString()}m (${extraKm}km): +₱${extraFare} (₱${fareMatrix.perKmRate}×4/km)`
+                    : 'Within 1,000m Base Zone (+₱0)'}
+                </span>
+              </div>
             </div>
-        </div>
+          );
+        })()}
 
         <button 
            onClick={handleConfirm} 

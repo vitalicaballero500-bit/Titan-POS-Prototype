@@ -1,26 +1,30 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { IoCloseOutline, IoLocationSharp } from "react-icons/io5";
 import axios from 'axios';
 import { socket } from '../socket';
-import CustomModal from './CustomModal'; 
+import CustomModal from './CustomModal';
+import { Capacitor } from '@capacitor/core';
+import { App } from '@capacitor/app';
+import { LocalNotifications } from '@capacitor/local-notifications';
+import { Haptics, ImpactStyle } from '@capacitor/haptics';
+import { BackgroundMode } from '@awesome-cordova-plugins/background-mode';
 
-// === THE FIX: ENTERPRISE GOOGLE MAPS IMPORTS ===
+// === ENTERPRISE GOOGLE MAPS IMPORTS ===
 import { GoogleMap, useJsApiLoader } from '@react-google-maps/api';
 
-// === THE FIX: SYNCHRONIZE ENGINE PARAMETERS ===
 const GOOGLE_LIBRARIES = ['places'];
 
 function SearchingDriverScreen() {
-  // === THE FIX: BOOT ENGINE ===
   const { isLoaded } = useJsApiLoader({
     id: 'google-map-script',
     googleMapsApiKey: import.meta.env.VITE_GOOGLE_MAPS_API_KEY,
-    libraries: GOOGLE_LIBRARIES // <-- THIS PREVENTS THE FATAL CRASH
+    libraries: GOOGLE_LIBRARIES
   });
 
   const navigate = useNavigate();
   const bookingId = localStorage.getItem("currentBookingId");
+  const hasNotifiedAcceptance = useRef(false);
 
   const [modalState, setModalState] = useState({
     isOpen: false, title: "", message: "", type: "warning", isConfirm: false, actionContext: null
@@ -28,20 +32,112 @@ function SearchingDriverScreen() {
 
   const closeModal = () => setModalState(prev => ({ ...prev, isOpen: false }));
 
+  // === HELPER: FIRE HEADS-UP ANDROID NOTIFICATION + SOUND + HAPTICS WHEN DRIVER ACCEPTS ===
+  const triggerDriverFoundAlert = async (driverData = {}) => {
+    if (hasNotifiedAcceptance.current) return;
+    hasNotifiedAcceptance.current = true;
+
+    try { await Haptics.impact({ style: ImpactStyle.Heavy }); } catch (e) {}
+
+    if (Capacitor.isNativePlatform()) {
+      try {
+        await LocalNotifications.schedule({
+          notifications: [
+            {
+              title: "🛺 Driver Found!",
+              body: driverData.driverName 
+                ? `${driverData.driverName} (Body #${driverData.driverBodyNo || 'N/A'}) is on the way to pick you up!`
+                : "A POSO-verified tricycle driver has accepted your ride! Tap to track live.",
+              id: Math.floor(Date.now() % 100000),
+              channelId: 'passenger_ride_alerts',
+              smallIcon: "ic_stat_icon_config_sample"
+            }
+          ]
+        });
+      } catch (err) {
+        console.warn("Local Notification Error:", err);
+      }
+    }
+
+    navigate('/driver-found', { replace: true });
+  };
+
   useEffect(() => {
     if (!bookingId) {
       navigate('/dashboard');
       return;
     }
 
-    socket.on('ride_accepted', (data) => {
-      if (data.bookingId === bookingId) {
-        navigate('/driver-found');
-      }
-    });
+    // 1. Setup High-Priority Notification Channel & Foreground Multitasking Shield (TikTok / YouTube Safe)
+    const initMultitaskShield = async () => {
+      if (!Capacitor.isNativePlatform()) return;
+      try {
+        const perm = await LocalNotifications.checkPermissions();
+        if (perm.display !== 'granted') {
+          await LocalNotifications.requestPermissions();
+        }
+        await LocalNotifications.createChannel({
+          id: 'passenger_ride_alerts',
+          name: 'TricyCheck Passenger Ride Alerts',
+          description: 'Instant sound and vibration alerts when your driver accepts or arrives',
+          importance: 5,
+          visibility: 1,
+          vibration: true,
+          sound: 'default'
+        });
+      } catch (e) {}
 
-    socket.on('booking_timeout', (data) => {
-      if (data.bookingId === bookingId) {
+      try {
+        BackgroundMode.enable();
+        BackgroundMode.setDefaults({
+          title: "TricyCheck • Finding Your Ride",
+          text: "Broadcasting your pickup to nearby POSO drivers...",
+          icon: 'icon',
+          color: '00B14F',
+          resume: true,
+          hidden: false
+        });
+      } catch (e) {}
+    };
+    initMultitaskShield();
+
+    // 2. Check Booking Status Function (Used by Interval & App Resume)
+    const verifyRideState = async () => {
+      try {
+        const response = await axios.get(`https://tricycheck-api.onrender.com/api/bookings/${bookingId}`);
+        const st = response.data?.status;
+        if (['accepted', 'arrived', 'in_transit', 'in-transit', 'On Trip', 'in_progress'].includes(st)) {
+          await triggerDriverFoundAlert(response.data);
+        } else if (st === 'cancelled') {
+          if (Capacitor.isNativePlatform()) {
+            try { BackgroundMode.disable(); } catch (e) {}
+          }
+          localStorage.removeItem("currentBookingId");
+          navigate('/dashboard', { replace: true });
+        }
+      } catch (error) {
+        if (error.response && error.response.status === 404) {
+          if (Capacitor.isNativePlatform()) {
+            try { BackgroundMode.disable(); } catch (e) {}
+          }
+          localStorage.removeItem("currentBookingId");
+          navigate('/dashboard', { replace: true });
+        }
+      }
+    };
+
+    const handleRideAcceptedSocket = (data) => {
+      const incomingId = String(data.bookingId || data._id || '');
+      if (incomingId === String(bookingId)) {
+        triggerDriverFoundAlert(data);
+      }
+    };
+
+    const handleTimeoutSocket = (data) => {
+      if (String(data.bookingId) === String(bookingId)) {
+        if (Capacitor.isNativePlatform()) {
+          try { BackgroundMode.disable(); } catch (e) {}
+        }
         localStorage.removeItem("currentBookingId");
         setModalState({
           isOpen: true, title: "All Drivers Busy",
@@ -49,28 +145,35 @@ function SearchingDriverScreen() {
           type: "warning", isConfirm: false, actionContext: "TIMEOUT_ACK" 
         });
       }
-    });
+    };
 
-    const checkStatus = setInterval(async () => {
-      try {
-        const response = await axios.get(`https://tricycheck-api.onrender.com/api/bookings/${bookingId}`);
-        if (response.data.status === 'accepted') {
-          clearInterval(checkStatus);
-          navigate('/driver-found');
-        } 
-      } catch (error) {
-        if (error.response && error.response.status === 404) {
-          clearInterval(checkStatus);
-          localStorage.removeItem("currentBookingId");
-          navigate('/dashboard');
+    socket.on('ride_accepted', handleRideAcceptedSocket);
+    socket.on('booking_timeout', handleTimeoutSocket);
+
+    // 3. Instant Sync When Passenger Switches Back from TikTok / YouTube
+    let appStateListener;
+    if (Capacitor.isNativePlatform()) {
+      App.addListener('appStateChange', ({ isActive }) => {
+        if (isActive) {
+          socket.connect();
+          verifyRideState();
         }
-      }
-    }, 2000);
+      }).then(listener => { appStateListener = listener; });
+    }
+
+    const handleOnline = () => verifyRideState();
+    window.addEventListener('online', handleOnline);
+
+    const checkStatus = setInterval(verifyRideState, 2500);
 
     return () => {
       clearInterval(checkStatus);
-      socket.off('ride_accepted');
-      socket.off('booking_timeout');
+      window.removeEventListener('online', handleOnline);
+      socket.off('ride_accepted', handleRideAcceptedSocket);
+      socket.off('booking_timeout', handleTimeoutSocket);
+      if (appStateListener && typeof appStateListener.remove === 'function') {
+        appStateListener.remove();
+      }
     };
   }, [navigate, bookingId]);
 
@@ -85,6 +188,9 @@ function SearchingDriverScreen() {
   const executeCancel = async () => {
     closeModal();
     try {
+      if (Capacitor.isNativePlatform()) {
+        try { BackgroundMode.disable(); } catch (e) {}
+      }
       await axios.delete(`https://tricycheck-api.onrender.com/api/bookings/delete/${bookingId}`);
       socket.emit('passenger_cancelled', { bookingId });
       
@@ -121,7 +227,7 @@ function SearchingDriverScreen() {
         }
       `}</style>
 
-      {/* === THE FIX: LIVE GOOGLE MAPS DARK-MODE RADAR BACKGROUND === */}
+      {/* LIVE GOOGLE MAPS DARK-MODE RADAR BACKGROUND */}
       <div className="absolute inset-0 z-0 pointer-events-none">
         {isLoaded && (
             <GoogleMap
@@ -132,7 +238,6 @@ function SearchingDriverScreen() {
                     disableDefaultUI: true,
                     gestureHandling: 'none',
                     keyboardShortcuts: false,
-                    // Inject a sleek dark mode theme to match your radar animations
                     styles: [
                         { elementType: "geometry", stylers: [{ color: "#212121" }] },
                         { elementType: "labels.icon", stylers: [{ visibility: "off" }] },
@@ -147,7 +252,6 @@ function SearchingDriverScreen() {
                 }}
             />
         )}
-        {/* Cinematic Vignette Overlay */}
         <div className="absolute inset-0 bg-[radial-gradient(circle_at_center,transparent_0%,rgba(15,23,42,0.95)_100%)]"></div>
       </div>
 
@@ -182,7 +286,7 @@ function SearchingDriverScreen() {
         </div>
       </div>
 
-      <div className="absolute bottom-24 z-10 text-center px-8 w-full animate-slide-up">
+      <div className="absolute bottom-20 z-10 text-center px-8 w-full animate-slide-up">
         <h2 className="text-white text-2xl font-black mb-3 tracking-wide drop-shadow-lg flex items-center justify-center">
             Finding a Driver
             <span className="flex space-x-1 ml-2">
@@ -191,9 +295,12 @@ function SearchingDriverScreen() {
                <span className="animate-bounce" style={{ animationDelay: '0.4s' }}>.</span>
             </span>
         </h2>
-        <div className="bg-slate-800/80 backdrop-blur-md border border-slate-700 p-4 rounded-2xl shadow-xl">
-            <p className="text-slate-300 text-sm font-medium leading-relaxed">
+        <div className="bg-slate-800/80 backdrop-blur-md border border-slate-700 p-4 rounded-2xl shadow-xl space-y-1.5">
+            <p className="text-slate-200 text-sm font-bold leading-relaxed">
                 Broadcasting your location to verified POSO drivers in your area.
+            </p>
+            <p className="text-emerald-400 text-[11px] font-bold">
+                🔔 Background Guard Active: You may switch to other apps—we will notify you with sound & vibration the moment a driver accepts!
             </p>
         </div>
       </div>

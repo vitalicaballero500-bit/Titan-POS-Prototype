@@ -198,23 +198,19 @@ function VerifyTricycleScreen() {
                             {driver.firstName} {driver.lastNameInitial ? `${driver.lastNameInitial}.` : driver.lastName}
                         </h3>
                         
-                        <p className="text-xs font-bold text-gray-500 uppercase tracking-wider mb-3 relative z-10">
-                            {driver.homeToda || "Calasiao"}
-                        </p>
-
-                        <div className="flex items-center justify-center space-x-1 text-yellow-400 mb-5 relative z-10">
-                            <IoStar /><IoStar /><IoStar /><IoStar /><IoStar className="text-yellow-400/50" />
-                            <span className="text-gray-600 font-bold text-sm ml-1">{driver.rating || '5.0'} Rating</span>
+                        <div className="inline-flex items-center space-x-1.5 bg-emerald-50 border border-emerald-200 text-emerald-800 px-3 py-1 rounded-full text-[10px] font-black uppercase tracking-widest mb-4 relative z-10">
+                            <IoShieldCheckmark className="text-emerald-600 text-sm" />
+                            <span>Official POSO Accredited Operator • Calasiao</span>
                         </div>
 
-                        <div className="grid grid-cols-2 gap-3 mt-4 relative z-10">
-                            <div className="bg-green-50/50 p-4 rounded-xl border border-green-100">
-                                <p className="text-[10px] text-gray-400 font-bold uppercase tracking-wider mb-1">Body No.</p>
+                        <div className="grid grid-cols-2 gap-3 mt-2 relative z-10">
+                            <div className="bg-emerald-50/70 p-4 rounded-2xl border border-emerald-200 shadow-sm">
+                                <p className="text-[10px] text-emerald-700 font-black uppercase tracking-widest mb-1">MTOP Body No.</p>
                                 <p className="font-black text-angkasBlue text-2xl leading-none">{driver.bodyNo}</p>
                             </div>
-                            <div className="bg-green-50/50 p-4 rounded-xl border border-green-100">
-                                <p className="text-[10px] text-gray-400 font-bold uppercase tracking-wider mb-1">Plate No.</p>
-                                <p className="font-mono font-bold text-gray-700 text-sm mt-1">{driver.plateNo || driver.plate || "N/A"}</p>
+                            <div className="bg-slate-50 p-4 rounded-2xl border border-slate-200 shadow-sm">
+                                <p className="text-[10px] text-slate-400 font-black uppercase tracking-widest mb-1">LTO Plate / MV No.</p>
+                                <p className="font-mono font-black text-slate-800 text-base mt-1">{driver.plateNo || driver.plate || "N/A"}</p>
                             </div>
                         </div>
                     </div>

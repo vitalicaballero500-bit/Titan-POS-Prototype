@@ -7,7 +7,8 @@ import CustomModal from './CustomModal';
 import { Keyboard } from '@capacitor/keyboard'; 
 import { Geolocation } from '@capacitor/geolocation'; 
 import { CapacitorBarcodeScanner } from '@capacitor/barcode-scanner'; 
-import { Capacitor } from '@capacitor/core'; // <--- ADD THIS LINE 
+import { Capacitor } from '@capacitor/core';
+import { LocalNotifications } from '@capacitor/local-notifications';
 import * as turf from '@turf/turf';
 
 // === THE FIX: ENTERPRISE GOOGLE MAPS ENGINE ===
@@ -107,11 +108,50 @@ function DriverRideScreen() {
   const dropoff = location.state?.dropoff || savedRide.dropoffLocation;
   const fare = location.state?.fare || savedRide.fare;
 
-  const [status, setStatus] = useState("Navigate to Pickup");
+  const [status, setStatus] = useState(() => {
+    if (['in_transit', 'in-transit', 'On Trip', 'in_progress'].includes(savedRide.status)) return "In Transit";
+    if (savedRide.status === 'arrived') return "Arrived at Pickup";
+    return "Navigate to Pickup";
+  });
+  const [passengerSignal, setPassengerSignal] = useState('online'); // 'online' | 'offline'
+  const [isDriverOffline, setIsDriverOffline] = useState(!navigator.onLine);
   
   // === THE FIX: STALE CLOSURE BYPASS FOR HARDWARE GPS ===
   const statusRef = useRef(status);
   useEffect(() => { statusRef.current = status; }, [status]);
+
+  // === HYDRATE LIVE RIDE STAGE ON MOUNT OR RECONNECT ===
+  useEffect(() => {
+    if (!bookingId) return;
+    const syncRideStage = async () => {
+      try {
+        const res = await axios.get(`https://tricycheck-api.onrender.com/api/bookings/${bookingId}`);
+        if (res.data) {
+          localStorage.setItem("currentRideData", JSON.stringify(res.data));
+          if (['in_transit', 'in-transit', 'On Trip', 'in_progress'].includes(res.data.status)) {
+            setStatus("In Transit");
+          } else if (res.data.status === 'arrived') {
+            setStatus("Arrived at Pickup");
+          }
+        }
+      } catch (e) {}
+    };
+    syncRideStage();
+
+    const onOnline = () => {
+      setIsDriverOffline(false);
+      syncRideStage();
+      socket.emit('join_chat', { bookingId, role: 'driver' });
+    };
+    const onOffline = () => setIsDriverOffline(true);
+
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, [bookingId]);
 
   const [swipeReset, setSwipeReset] = useState(false);
   const [applyDiscount, setApplyDiscount] = useState(false); 
@@ -127,7 +167,7 @@ function DriverRideScreen() {
   
   // === THE FIX: HARDWARE TRACKING & KILL SWITCH REFERENCE ===
   const gpsWatchIdRef = useRef(null);
-  const isTeardown = useRef(false); // Prevents Double-Firing Modals
+  const isTeardown = useRef(false);
 
   const handleTouchStart = (e) => setTouchStart(e.targetTouches[0].clientY);
   const handleTouchMove = (e) => setTouchEnd(e.targetTouches[0].clientY);
@@ -144,27 +184,31 @@ function DriverRideScreen() {
       setDriverCancelPrompt({ ...driverCancelPrompt, isSubmitting: true });
       
       try {
-          await axios.put(`https://tricycheck-api.onrender.com/api/bookings/${bookingId}`, { status: 'cancelled' });
+          const token = localStorage.getItem('token');
+          const headers = { Authorization: `Bearer ${token}` };
+
+          await axios.put(`https://tricycheck-api.onrender.com/api/bookings/${bookingId}`, { 
+              status: 'cancelled',
+              cancelReason: driverCancelPrompt.reason 
+          }, { headers });
           
           const user = JSON.parse(localStorage.getItem('user') || '{}');
           await axios.post('https://tricycheck-api.onrender.com/api/tickets', {
-              passengerId: user.id || user._id, 
+              driverId: user.id || user._id, 
               bookingId: bookingId,
               type: 'Feedback', 
               priority: 'High',
               description: `Driver En-Route Cancellation. Reason: "${driverCancelPrompt.reason}"`
-          });
+          }, { headers });
 
           socket.emit('driver_cancelled', { bookingId, reason: driverCancelPrompt.reason });
           
-          // Execute Hardware Teardown on Cancel
           if (gpsWatchIdRef.current !== null) {
               Geolocation.clearWatch({ id: gpsWatchIdRef.current });
               gpsWatchIdRef.current = null;
           }
           await axios.put('https://tricycheck-api.onrender.com/api/auth/status', { driverId: user.id || user._id, driverStatus: 'Active' });
 
-          // === THE FIX: CLEAR BOTH STORAGE KEYS (DRIVER CANCEL) ===
           localStorage.removeItem("currentBookingId");
           localStorage.removeItem("currentRideData");
           navigate('/driver'); 
@@ -186,17 +230,21 @@ function DriverRideScreen() {
       }
   };
 
-  // === THE FIX: THE "IN TRANSIT" HANDSHAKE ===
+  // === THE FIX: THE "IN TRANSIT" HANDSHAKE WITH JWT HEADER & STORAGE SYNC ===
   const handleVerifyPin = async (pinAttempt) => {
       setIsVerifyingPin(true);
       try {
+          const token = localStorage.getItem('token');
           const res = await axios.get(`https://tricycheck-api.onrender.com/api/bookings/${bookingId}`);
           if (res.data.boardingPin && res.data.boardingPin === pinAttempt) {
               
-              // 1. Officially update the backend database
-              await axios.put(`https://tricycheck-api.onrender.com/api/bookings/${bookingId}`, { status: 'in_transit' });
+              const updatedRes = await axios.put(
+                `https://tricycheck-api.onrender.com/api/bookings/${bookingId}`, 
+                { status: 'in_transit' },
+                { headers: { Authorization: `Bearer ${token}` } }
+              );
               
-              // 2. Alert the passenger via WebSocket
+              localStorage.setItem("currentRideData", JSON.stringify(updatedRes.data));
               socket.emit('ride_in_transit', { bookingId });
 
               setStatus("In Transit");
@@ -373,23 +421,52 @@ function DriverRideScreen() {
   useEffect(() => {
     if (!bookingId) return;
     
-    const handleReconnect = () => { socket.emit('join_chat', { bookingId }); };
+    const handleReconnect = () => { 
+        setIsDriverOffline(false);
+        socket.emit('join_chat', { bookingId, role: 'driver' }); 
+    };
     
     socket.on('connect', handleReconnect);
-    socket.emit('join_chat', { bookingId });
+    socket.emit('join_chat', { bookingId, role: 'driver' });
+
+    const heartbeat = setInterval(() => {
+        if (navigator.onLine) {
+            socket.emit('ride_heartbeat', { bookingId, role: 'driver' });
+        }
+    }, 10000);
     
-    socket.on('receive_message', (data) => setMessages(prev => [...prev, data]));
+    socket.on('chat_history', (history) => {
+        if (Array.isArray(history)) setMessages(history);
+    });
+
+    socket.on('receive_message', (data) => {
+        setMessages(prev => [...prev, data]);
+        if (data.sender === 'passenger' && Capacitor.isNativePlatform()) {
+            LocalNotifications.schedule({
+                notifications: [{
+                    title: `💬 Message from ${passengerName || 'Passenger'}`,
+                    body: data.text,
+                    id: Math.floor(Date.now() % 100000),
+                    channelId: 'ride_requests',
+                    smallIcon: "ic_stat_icon_config_sample"
+                }]
+            }).catch(() => {});
+        }
+    });
+
+    socket.on('participant_presence', (data) => {
+        if (data.bookingId === bookingId && data.role === 'passenger') {
+            setPassengerSignal(data.status);
+        }
+    });
 
     socket.on('passenger_cancelled', (data) => {
         if (data.bookingId === bookingId) {
-            // === THE FIX: PREVENT DOUBLE-FIRE TRAP ===
             if (isTeardown.current) return;
             isTeardown.current = true;
-            // =========================================
             showModal('warning', 'Ride Cancelled 🚨', 'The passenger has cancelled this booking. You are being routed back to the Radar.', async () => {
                 closeModal();
                 
-                // Hardware Teardown
                 if (gpsWatchIdRef.current !== null) {
                     Geolocation.clearWatch({ id: gpsWatchIdRef.current });
                     gpsWatchIdRef.current = null;
@@ -397,7 +474,6 @@ function DriverRideScreen() {
                 const user = JSON.parse(localStorage.getItem('user') || '{}');
                 await axios.put('https://tricycheck-api.onrender.com/api/auth/status', { driverId: user.id || user._id, driverStatus: 'Active' });
 
-                // === THE FIX: CLEAR BOTH STORAGE KEYS (PASSENGER CANCEL) ===
                 localStorage.removeItem("currentBookingId");
                 localStorage.removeItem("currentRideData");
                 navigate('/driver'); 
@@ -406,8 +482,11 @@ function DriverRideScreen() {
     });
     
     return () => {
+        clearInterval(heartbeat);
         socket.off('connect', handleReconnect);
+        socket.off('chat_history');
         socket.off('receive_message');
+        socket.off('participant_presence');
         socket.off('passenger_cancelled'); 
     };
   }, [bookingId, navigate]);
@@ -485,7 +564,7 @@ function DriverRideScreen() {
     socket.emit('driver_location_update', { bookingId, lat: newLat, lng: newLng });
   };
 
-  // === THE FIX: HARD TEARDOWN PROTOCOL ===
+  // === THE FIX: HARD TEARDOWN PROTOCOL (WITH JWT HEADER) ===
   const handleCompleteTrip = async () => {
     try {
       if (!bookingId) {
@@ -493,9 +572,12 @@ function DriverRideScreen() {
           return showModal('error', 'Missing Ride Data', 'Could not find the booking ID. Please return to the dashboard.');
       }
 
+      const token = localStorage.getItem('token');
       const finalFare = applyDiscount ? Math.floor(fare * 0.8) : fare;
       await axios.put(`https://tricycheck-api.onrender.com/api/bookings/${bookingId}`, { 
           status: "completed", driverId: driverId, fare: finalFare, discountApplied: applyDiscount
+      }, {
+          headers: { Authorization: `Bearer ${token}` }
       });
       
       socket.emit('trip_completed', { bookingId });
@@ -642,7 +724,18 @@ function DriverRideScreen() {
         
         <div className="flex justify-between items-center mb-2 border-b border-slate-100 pb-4 shrink-0">
           <div>
-            <h2 className="text-2xl font-black text-slate-900">{passengerName}</h2>
+            <div className="flex items-center space-x-2">
+              <h2 className="text-2xl font-black text-slate-900">{passengerName}</h2>
+              {passengerSignal === 'offline' ? (
+                <span className="bg-amber-100 text-amber-800 border border-amber-300 text-[9px] font-black uppercase px-2 py-0.5 rounded-full animate-pulse">
+                  🟠 Signal Lost / App Closed
+                </span>
+              ) : (
+                <span className="bg-emerald-100 text-emerald-700 border border-emerald-200 text-[9px] font-black uppercase px-2 py-0.5 rounded-full">
+                  🟢 Connected
+                </span>
+              )}
+            </div>
             <div className="flex items-center space-x-2 mt-1 mb-2">
                 <span className="font-mono font-bold text-slate-600 bg-slate-100 px-2 py-0.5 rounded text-xs border border-slate-200">
                     📞 {savedRide.passengerPhone || savedRide.passengerId?.phone || '000'}

@@ -3,6 +3,7 @@ import { useNavigate, useLocation } from 'react-router-dom';
 import { IoArrowBack, IoSearch, IoLocationSharp, IoWarning, IoHome, IoBriefcase, IoSchool, IoStar, IoMap, IoPerson, IoClose } from "react-icons/io5";
 import axios from 'axios';
 import { POI_CATEGORIES } from '../poiDatabase';
+import CustomModal from './CustomModal';
 import * as turf from '@turf/turf';
 
 // === THE FIX: ENTERPRISE GOOGLE IMPORTS ===
@@ -70,21 +71,39 @@ function SearchScreen() {
     };
     fetchLiveMatrix();
 
+    const applyBoundaryGeometry = (geo) => {
+      if (!geo) return;
+      const geoFeature = turf.feature(geo);
+      setBoundaryGeoJSON(geoFeature);
+
+      const regionalWorld = turf.bboxPolygon([119.0, 15.0, 121.0, 17.0]);
+      let mask = turf.mask(geoFeature, regionalWorld);
+      mask = turf.rewind(mask, { mutate: true });
+
+      setMaskGeoJSON(mask);
+    };
+
     const fetchBoundary = async () => {
+      const cachedGeo = localStorage.getItem('calasiao_boundary_geojson');
+      if (cachedGeo) {
+        try { applyBoundaryGeometry(JSON.parse(cachedGeo)); } catch (e) {}
+      }
+
       try {
-        const response = await axios.get('https://nominatim.openstreetmap.org/search', { params: { city: 'Calasiao', state: 'Pangasinan', country: 'Philippines', format: 'json', polygon_geojson: 1, limit: 1 } });
-        if (response.data && response.data.length > 0) {
-          // === THE FIX: GOOGLE MAPS STRICT GEOMETRY PROTOCOL ===
+        let response = await axios.get('https://nominatim.openstreetmap.org/lookup', {
+          params: { osm_ids: 'R3488430', format: 'json', polygon_geojson: 1 }
+        });
+
+        if (!response.data || response.data.length === 0 || !response.data[0].geojson) {
+          response = await axios.get('https://nominatim.openstreetmap.org/search', {
+            params: { city: 'Calasiao', state: 'Pangasinan', country: 'Philippines', format: 'json', polygon_geojson: 1, limit: 1 }
+          });
+        }
+
+        if (response.data && response.data.length > 0 && response.data[0].geojson) {
           const geo = response.data[0].geojson;
-          const geoFeature = turf.feature(geo);
-          setBoundaryGeoJSON(geoFeature);
-          
-          const regionalWorld = turf.bboxPolygon([119.0, 15.0, 121.0, 17.0]); 
-          let mask = turf.mask(geoFeature, regionalWorld);
-          mask = turf.rewind(mask, { mutate: true }); 
-          
-          setMaskGeoJSON(mask);
-          // =====================================================
+          localStorage.setItem('calasiao_boundary_geojson', JSON.stringify(geo));
+          applyBoundaryGeometry(geo);
         }
       } catch (error) {}
     };
@@ -199,11 +218,14 @@ function SearchScreen() {
               service.getPlacePredictions(searchConfig, (predictions, status) => {
                   if (status === window.google.maps.places.PlacesServiceStatus.OK && predictions) {
                       const filteredPredictions = predictions.filter(p => {
-                          const address = (p.structured_formatting.secondary_text || "").toLowerCase();
+                          const address = `${p.structured_formatting.main_text || ""} ${p.structured_formatting.secondary_text || ""}`.toLowerCase();
                           return !address.includes("dagupan") && 
                                  !address.includes("san carlos") && 
                                  !address.includes("malasiqui") && 
-                                 !address.includes("santa barbara");
+                                 !address.includes("santa barbara") &&
+                                 !address.includes("binmaley") &&
+                                 !address.includes("mapandan") &&
+                                 !address.includes("mangaldan");
                       });
                       
                       setResults(filteredPredictions.map(p => ({
@@ -218,7 +240,20 @@ function SearchScreen() {
               });
     }, 600);
     return () => clearTimeout(delayDebounceFn);
-  }, [searchQuery]);
+  }, [searchQuery, boundaryGeoJSON]);
+
+  const [modalConfig, setModalConfig] = useState({ isOpen: false, type: 'error', title: '', message: '' });
+
+  const isPointInCalasiao = (lat, lng) => {
+      try {
+          const pt = turf.point([lng, lat]);
+          if (boundaryGeoJSON) return turf.booleanPointInPolygon(pt, boundaryGeoJSON);
+          const fallbackBox = turf.bboxPolygon([120.3200, 15.9800, 120.3900, 16.0500]);
+          return turf.booleanPointInPolygon(pt, fallbackBox);
+      } catch (e) {
+          return false;
+      }
+  };
 
   const handleSelectPlace = (place) => {
      const geocoder = new window.google.maps.Geocoder();
@@ -227,12 +262,14 @@ function SearchScreen() {
              const lat = results[0].geometry.location.lat();
              const lng = results[0].geometry.location.lng();
              
-             if (boundaryGeoJSON) {
-                 const pt = turf.point([lng, lat]);
-                 if (!turf.booleanPointInPolygon(pt, boundaryGeoJSON)) {
-                     alert("This location is outside POSO jurisdiction. Please select a destination inside Calasiao.");
-                     return;
-                 }
+             if (!isPointInCalasiao(lat, lng)) {
+                 setModalConfig({
+                     isOpen: true,
+                     type: 'error',
+                     title: 'Outside Calasiao Jurisdiction',
+                     message: `${place.main_text} is outside POSO Calasiao jurisdiction. Please select a destination strictly inside Calasiao.`
+                 });
+                 return;
              }
              
              processRouting(lat, lng, place.main_text);
@@ -240,37 +277,44 @@ function SearchScreen() {
      });
   };
 
-  // === THE FIX: DYNAMIC CATEGORY RADAR ===
+  // === THE FIX: DYNAMIC CATEGORY RADAR (STRICT CALASIAO FILTER) ===
   const handleCategoryClick = (cat) => {
+      const isOutsideLabel = (txt = '') => {
+          const lower = txt.toLowerCase();
+          return lower.includes('dagupan') || lower.includes('santa barbara') || lower.includes('sta. barbara') ||
+                 lower.includes('san carlos') || lower.includes('binmaley') || lower.includes('malasiqui') ||
+                 lower.includes('mangaldan') || lower.includes('mapandan');
+      };
+
       if (cat.places && cat.places.length > 0) {
-          setSelectedCategory(cat);
+          const filtered = cat.places.filter(p => isPointInCalasiao(p.lat, p.lng) && !isOutsideLabel(p.label || p.name));
+          setSelectedCategory({ ...cat, places: filtered });
       } else {
           if (!window.google) return;
           const service = new window.google.maps.places.PlacesService(document.createElement('div'));
           service.textSearch({
-              location: new window.google.maps.LatLng(exactPickupLat || 16.0089, exactPickupLng || 120.3572),
-              radius: 4000, query: `${cat.searchQuery} in Calasiao`
+              location: new window.google.maps.LatLng(16.0089, 120.3572),
+              radius: 3500, query: `${cat.searchQuery} in Calasiao, Pangasinan`
           }, (results, status) => {
               if (status === window.google.maps.places.PlacesServiceStatus.OK && results) {
                   let livePlaces = results.map(f => ({
                       name: f.name, lat: f.geometry.location.lat(), lng: f.geometry.location.lng(), label: f.formatted_address
                   }));
 
-                  // === THE FIX: STRICT TURF.JS BOUNDARY BOUNCER ===
-                  if (boundaryGeoJSON) {
-                      livePlaces = livePlaces.filter(place => {
-                          const pt = turf.point([place.lng, place.lat]);
-                          return turf.booleanPointInPolygon(pt, boundaryGeoJSON);
-                      });
-                  }
-                  
-                  livePlaces = livePlaces.slice(0, 15);
-                  // ================================================
+                  livePlaces = livePlaces.filter(place => 
+                      isPointInCalasiao(place.lat, place.lng) &&
+                      !isOutsideLabel(`${place.name} ${place.label}`)
+                  ).slice(0, 15);
                   
                   if (livePlaces.length > 0) {
                       setSelectedCategory({ ...cat, places: livePlaces });
                   } else {
-                      alert(`No ${cat.searchQuery.toLowerCase()} found strictly inside Calasiao borders.`);
+                      setModalConfig({
+                          isOpen: true,
+                          type: 'info',
+                          title: 'No Locations Found',
+                          message: `No ${cat.searchQuery.toLowerCase()} found strictly inside Calasiao borders.`
+                      });
                   }
               }
           });
@@ -408,13 +452,18 @@ function SearchScreen() {
               <p className="text-sm font-semibold text-gray-700 truncate w-full">{pickupAddress || "Pinned Pickup Location"}</p>
             </div>
             
-            <div className="bg-emerald-50 p-3 rounded-lg border border-emerald-200 flex items-center shadow-inner">
+            <div className="bg-emerald-50 p-3 rounded-xl border border-emerald-200 flex items-center shadow-inner">
               <input 
-                type="text" placeholder="Search Calasiao (e.g. San Miguel)" 
-                className="bg-transparent w-full outline-none text-gray-800 font-semibold placeholder-gray-400"
-                autoFocus value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)}
+                type="text" placeholder="Tap here to search Calasiao destination..." 
+                className="bg-transparent w-full outline-none text-gray-800 font-semibold placeholder-gray-400 text-sm"
+                value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)}
               />
-              {loading ? <div className="animate-spin rounded-full h-4 w-4 border-b-2 border-angkasBlue"></div> : <IoSearch className="text-gray-400 text-xl" />}
+              {searchQuery ? (
+                <button type="button" onClick={() => setSearchQuery('')} className="text-gray-400 hover:text-gray-600 mr-1">
+                  <IoClose className="text-lg" />
+                </button>
+              ) : null}
+              {loading ? <div className="animate-spin rounded-full h-4 w-4 border-b-2 border-angkasBlue"></div> : <IoSearch className="text-emerald-600 text-xl" />}
             </div>
 
             <div className="bg-white border border-emerald-100 p-3 rounded-xl shadow-sm flex flex-col space-y-2">
@@ -442,13 +491,13 @@ function SearchScreen() {
 
       <div className="bg-yellow-50 px-4 py-2 flex items-center space-x-2 border-b border-yellow-100 shrink-0">
         <IoWarning className="text-yellow-600 text-xs" />
-        <p className="text-[10px] text-yellow-700 font-bold">Only showing results within Calasiao, Pangasinan.</p>
+        <p className="text-[10px] text-yellow-700 font-bold">Only showing results strictly within Calasiao, Pangasinan.</p>
       </div>
 
       <div className="flex-1 overflow-y-auto p-4">
-          <button onClick={() => setIsMapMode(true)} className="w-full bg-emerald-50 text-angkasBlue py-4 rounded-2xl flex items-center justify-center space-x-2 font-black hover:bg-emerald-100 transition-all mb-4 border border-emerald-200 active:scale-95 shadow-sm">
+          <button onClick={() => setIsMapMode(true)} className="w-full bg-emerald-50 text-angkasBlue py-3.5 rounded-2xl flex items-center justify-center space-x-2 font-black hover:bg-emerald-100 transition-all mb-4 border-2 border-emerald-300 active:scale-95 shadow-sm">
              <IoMap className="text-xl" />
-             <span>📍 Choose Destination on Map</span>
+             <span>📍 Pin Exact Destination on Map</span>
           </button>
 
           {searchQuery.length > 0 ? (
@@ -467,38 +516,54 @@ function SearchScreen() {
                {!loading && results.length === 0 && ( <p className="text-center text-gray-400 mt-6 text-sm">No results found in Calasiao.</p> )}
              </div>
           ) : (
-             <div className="space-y-3 animate-fade-in">
-                <h3 className="text-xs font-bold text-gray-400 uppercase tracking-wider mb-3 ml-1 mt-2">Explore Categories</h3>
-                <div className="flex overflow-x-auto space-x-3 pb-4 mb-2 no-scrollbar px-1" style={{ scrollSnapType: 'x mandatory' }}>
-                    {POI_CATEGORIES.map((cat) => (
-                        <button 
-                            key={cat.id} 
-                            onClick={() => handleCategoryClick(cat)}
-                            className="bg-white border border-gray-100 shadow-sm p-4 rounded-3xl flex flex-col items-center justify-center hover:bg-emerald-50 hover:border-emerald-200 active:scale-95 transition-all shrink-0 w-24"
-                            style={{ scrollSnapAlign: 'start' }}
-                        >
-                            <span className="text-3xl mb-2">{cat.icon}</span>
-                            <span className="text-[10px] font-black text-slate-600 tracking-wider text-center">{cat.name}</span>
-                        </button>
-                    ))}
+             <div className="space-y-4 animate-fade-in">
+                {/* SAVED PLACES FIRST SO USER SEES THEM IMMEDIATELY WITHOUT KEYBOARD COVERING */}
+                <div>
+                  <div className="flex justify-between items-center mb-2 ml-1">
+                    <h3 className="text-xs font-black text-emerald-700 uppercase tracking-widest">📌 Your Saved Places</h3>
+                    <button type="button" onClick={() => navigate('/saved-places')} className="text-[11px] font-black text-angkasBlue hover:underline">
+                      + Manage Pins
+                    </button>
+                  </div>
+                  {savedPlaces.length === 0 ? (
+                     <button type="button" onClick={() => navigate('/saved-places')} className="w-full text-sm text-gray-400 text-center py-5 bg-gray-50 rounded-2xl border border-gray-200 border-dashed hover:bg-emerald-50/40 transition-colors">
+                        No places pinned yet.<br/><span className="text-xs font-bold text-angkasBlue">Tap here to pin Home, Work, or School</span>
+                     </button>
+                  ) : (
+                     <div className="space-y-2">
+                       {savedPlaces.map((place, index) => (
+                          <button key={index} onClick={() => handleSelectSavedPlace(place)} className="w-full bg-emerald-50/60 p-3.5 rounded-2xl shadow-sm border-2 border-emerald-200 flex items-center space-x-3.5 hover:bg-emerald-100/70 active:scale-[0.99] transition-all text-left">
+                             <div className="w-10 h-10 bg-white rounded-xl flex items-center justify-center text-xl shadow-sm border border-emerald-100 shrink-0">{getIconForType(place.type)}</div>
+                             <div className="flex-1 min-w-0">
+                                <span className="inline-block bg-emerald-600 text-white text-[9px] font-black uppercase tracking-widest px-2 py-0.5 rounded-md mb-0.5">
+                                  {place.type?.startsWith("other") ? "Pinned Place" : place.type}
+                                </span>
+                                <p className="font-black text-slate-900 leading-tight truncate text-sm">{place.name}</p>
+                             </div>
+                             <IoLocationSharp className="text-emerald-600 text-xl shrink-0" />
+                          </button>
+                       ))}
+                     </div>
+                  )}
                 </div>
 
-                <h3 className="text-xs font-bold text-gray-400 uppercase tracking-wider mb-2 ml-1">Saved Places</h3>
-                {savedPlaces.length === 0 ? (
-                   <p className="text-sm text-gray-400 text-center py-6 bg-gray-50 rounded-xl border border-gray-100 border-dashed">
-                      No places saved yet.<br/>Go to the sidebar to add Home or Work.
-                   </p>
-                ) : (
-                   savedPlaces.map((place, index) => (
-                      <button key={index} onClick={() => handleSelectSavedPlace(place)} className="w-full bg-white p-4 rounded-xl shadow-sm border border-gray-100 flex items-center space-x-4 hover:bg-emerald-50 transition-colors text-left">
-                         <div className="w-10 h-10 bg-gray-50 rounded-full flex items-center justify-center text-xl shadow-inner">{getIconForType(place.type)}</div>
-                         <div>
-                            <p className="text-[10px] text-gray-400 font-bold uppercase tracking-wider mb-0.5">{place.type.replace("other_", "Saved ")}</p>
-                            <p className="font-bold text-gray-800 leading-tight">{place.name}</p>
-                         </div>
-                      </button>
-                   ))
-                )}
+                {/* GLOWING NEON EXPLORE CATEGORIES */}
+                <div>
+                  <h3 className="text-xs font-black text-slate-500 uppercase tracking-widest mb-2.5 ml-1">✨ Explore Calasiao Categories</h3>
+                  <div className="flex overflow-x-auto space-x-3 pb-3 pt-1 no-scrollbar px-1" style={{ scrollSnapType: 'x mandatory' }}>
+                      {POI_CATEGORIES.map((cat) => (
+                          <button 
+                              key={cat.id} 
+                              onClick={() => handleCategoryClick(cat)}
+                              className="bg-slate-900 border-2 border-emerald-400 shadow-[0_0_15px_rgba(16,185,129,0.45)] p-3.5 rounded-3xl flex flex-col items-center justify-center hover:bg-emerald-950 active:scale-95 transition-all shrink-0 w-24"
+                              style={{ scrollSnapAlign: 'start' }}
+                          >
+                              <span className="text-3xl mb-1.5 drop-shadow-[0_0_6px_rgba(16,185,129,0.8)]">{cat.icon}</span>
+                              <span className="text-[10px] font-black text-emerald-100 tracking-wider text-center leading-tight">{cat.name}</span>
+                          </button>
+                      ))}
+                  </div>
+                </div>
              </div>
           )}
       </div>
@@ -509,7 +574,7 @@ function SearchScreen() {
                   <div className="w-14 h-1.5 bg-slate-200 rounded-full mx-auto mb-5"></div>
                   <div className="flex justify-between items-center mb-6">
                       <div className="flex items-center space-x-3">
-                          <div className="w-12 h-12 bg-emerald-50 rounded-full flex items-center justify-center text-2xl border border-emerald-100">{selectedCategory.icon}</div>
+                          <div className="w-12 h-12 bg-emerald-50 rounded-full flex items-center justify-center text-2xl border border-emerald-200 shadow-[0_0_12px_rgba(16,185,129,0.3)]">{selectedCategory.icon}</div>
                           <h3 className="text-xl font-black text-slate-800">{selectedCategory.name}</h3>
                       </div>
                       <button onClick={() => setSelectedCategory(null)} className="w-10 h-10 bg-slate-100 rounded-full flex items-center justify-center text-slate-500 hover:bg-slate-200 active:scale-90 transition-transform"><IoClose className="text-xl" /></button>
@@ -519,14 +584,14 @@ function SearchScreen() {
                       {selectedCategory.places.map((place, idx) => (
                           <button 
                               key={idx} 
-                              onClick={() => { setSelectedCategory(null); processRouting(place.lat, place.lng, place.label); }} 
-                              className="w-full bg-slate-50 border border-slate-100 p-5 rounded-2xl flex items-center justify-between hover:bg-emerald-50 hover:border-emerald-200 active:scale-95 transition-all text-left group"
+                              onClick={() => { setSelectedCategory(null); processRouting(place.lat, place.lng, place.name); }} 
+                              className="w-full bg-slate-50 border border-slate-200 p-4 rounded-2xl flex items-center justify-between hover:bg-emerald-50 hover:border-emerald-300 active:scale-95 transition-all text-left group"
                           >
-                              <div>
-                                  <h4 className="font-bold text-slate-800 text-base group-hover:text-angkasBlue transition-colors">{place.name}</h4>
-                                  <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider mt-1">{place.label}</p>
+                              <div className="pr-3">
+                                  <h4 className="font-black text-slate-800 text-sm group-hover:text-angkasBlue transition-colors">{place.name}</h4>
+                                  <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider mt-1 line-clamp-1">{place.label}</p>
                               </div>
-                              <div className="w-10 h-10 bg-white rounded-full flex items-center justify-center shadow-sm group-hover:bg-angkasBlue group-hover:text-white transition-colors">
+                              <div className="w-10 h-10 bg-white rounded-full flex items-center justify-center shadow-sm group-hover:bg-angkasBlue group-hover:text-white transition-colors shrink-0">
                                   <IoLocationSharp className="text-lg text-slate-400 group-hover:text-white" />
                               </div>
                           </button>
@@ -535,6 +600,14 @@ function SearchScreen() {
               </div>
           </div>
       )}
+
+      <CustomModal
+        isOpen={modalConfig.isOpen}
+        type={modalConfig.type}
+        title={modalConfig.title}
+        message={modalConfig.message}
+        onConfirm={() => setModalConfig(prev => ({ ...prev, isOpen: false }))}
+      />
 
     </div>
   );

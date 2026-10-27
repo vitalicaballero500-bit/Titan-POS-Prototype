@@ -11,6 +11,8 @@ import QRCode from "react-qr-code";
 // === THE FIX: KEYBOARD & CAPACITOR HARDWARE SCANNERS ===
 import { Capacitor } from '@capacitor/core';
 import { Keyboard } from '@capacitor/keyboard'; 
+import { LocalNotifications } from '@capacitor/local-notifications';
+import { BackgroundMode } from '@awesome-cordova-plugins/background-mode'; 
 
 // === THE FIX: ENTERPRISE GOOGLE MAPS ENGINE ===
 import { GoogleMap, PolylineF, OverlayView, useJsApiLoader } from '@react-google-maps/api';
@@ -37,8 +39,10 @@ function DriverFoundScreen() {
   const [dropoffPos, setDropoffPos] = useState(null);
   const [routeToPickup, setRouteToPickup] = useState([]);
   const [liveETA, setLiveETA] = useState("Calculating..."); 
-  const [driverBearing, setDriverBearing] = useState(0); // === THE FIX: Bearing State ===
+  const [driverBearing, setDriverBearing] = useState(0);
   const [rideStatus, setRideStatus] = useState("accepted");
+  const [isOffline, setIsOffline] = useState(!navigator.onLine);
+  const [driverOnlineStatus, setDriverOnlineStatus] = useState('online');
 
   const [isChatOpen, setIsChatOpen] = useState(false);
   const [messages, setMessages] = useState([]);
@@ -91,13 +95,39 @@ function DriverFoundScreen() {
         try {
             const response = await axios.get(`https://tricycheck-api.onrender.com/api/bookings/${bookingId}`);
             const data = response.data;
+            if (data.status === 'completed') {
+                navigate('/completed', { replace: true });
+                return;
+            }
+            if (data.status === 'cancelled') {
+                localStorage.removeItem("currentBookingId");
+                navigate('/dashboard', { replace: true });
+                return;
+            }
+            if (['in_transit', 'in-transit', 'On Trip', 'in_progress'].includes(data.status)) {
+                setRideStatus('in_transit');
+            }
             setRideDetails(data);
             setPickupPos([data.pickupLat, data.pickupLng]);
             setDropoffPos([data.dropoffLat, data.dropoffLng]);
-            setDriverPos([data.pickupLat, data.pickupLng]);
+            setDriverPos(prev => prev || [data.pickupLat, data.pickupLng]);
         } catch (error) { console.error("Error fetching ride data:", error); }
     };
     fetchBookingData();
+
+    const handleOnline = () => {
+        setIsOffline(false);
+        fetchBookingData();
+        socket.emit('join_chat', { bookingId, role: 'passenger' });
+    };
+    const handleOffline = () => setIsOffline(true);
+
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+        window.removeEventListener('online', handleOnline);
+        window.removeEventListener('offline', handleOffline);
+    };
   }, [bookingId, navigate]);
 
   // === THE FIX: DYNAMIC TARGET SWITCHING (PASSENGER) ===
@@ -189,18 +219,50 @@ function DriverFoundScreen() {
   useEffect(() => {
     if (!bookingId) return;
 
-    const handleReconnect = () => { socket.emit('join_chat', { bookingId }); };
+    // Ensure Notification Channel & Background Multitasking Shield stay active while Passenger is on TikTok/YouTube
+    if (Capacitor.isNativePlatform()) {
+      LocalNotifications.createChannel({
+        id: 'passenger_ride_alerts',
+        name: 'TricyCheck Passenger Ride Alerts',
+        description: 'Instant sound and vibration alerts for driver chat, arrival, and trip updates',
+        importance: 5,
+        visibility: 1,
+        vibration: true,
+        sound: 'default'
+      }).catch(() => {});
+
+      try {
+        BackgroundMode.enable();
+        BackgroundMode.setDefaults({
+          title: "TricyCheck • Ride in Progress",
+          text: "Connected to your POSO-verified driver. You will be alerted on chat or arrival.",
+          icon: 'icon',
+          color: '00B14F',
+          resume: true,
+          hidden: false
+        });
+      } catch (e) {}
+    }
+
+    const handleReconnect = () => { 
+        setIsOffline(false);
+        socket.emit('join_chat', { bookingId, role: 'passenger' }); 
+    };
     
     socket.on('connect', handleReconnect); 
-    socket.emit('join_chat', { bookingId });
+    socket.emit('join_chat', { bookingId, role: 'passenger' });
 
-    const heartbeat = setInterval(() => { socket.emit('join_chat', { bookingId }); }, 60000);
+    const heartbeat = setInterval(() => { 
+        if (navigator.onLine) {
+            socket.emit('ride_heartbeat', { bookingId, role: 'passenger' }); 
+        }
+    }, 10000);
 
     socket.on('driver_location_update', (data) => {
         if (data.bookingId === bookingId) {
+            setDriverOnlineStatus('online');
             setDriverPos(prev => {
                 if (prev && (prev[0] !== data.lat || prev[1] !== data.lng)) {
-                    // === THE FIX: Update bearing for Mapbox Marker Rotation ===
                     const bearing = turf.bearing(turf.point([prev[1], prev[0]]), turf.point([data.lng, data.lat]));
                     setDriverBearing(bearing);
                 }
@@ -209,11 +271,54 @@ function DriverFoundScreen() {
         }
     });
 
-    socket.on('trip_completed', (data) => {
-      if (data.bookingId === bookingId) navigate('/completed');
+    socket.on('participant_presence', (data) => {
+        if (data.bookingId === bookingId && data.role === 'driver') {
+            setDriverOnlineStatus(data.status);
+        }
     });
 
-    socket.on('receive_message', (data) => { setMessages(prev => [...prev, data]); });
+    socket.on('ride_in_transit', (data) => {
+        if (data.bookingId === bookingId) {
+            setRideStatus('in_transit');
+        }
+    });
+
+    socket.on('trip_completed', (data) => {
+      if (data.bookingId === bookingId) {
+        if (Capacitor.isNativePlatform()) {
+          try { BackgroundMode.disable(); } catch (e) {}
+          LocalNotifications.schedule({
+            notifications: [{
+              title: "✅ Trip Completed!",
+              body: "You have arrived at your destination. Thank you for riding with TricyCheck!",
+              id: Math.floor(Date.now() % 100000),
+              channelId: 'passenger_ride_alerts',
+              smallIcon: "ic_stat_icon_config_sample"
+            }]
+          }).catch(() => {});
+        }
+        navigate('/completed');
+      }
+    });
+
+    socket.on('chat_history', (history) => {
+        if (Array.isArray(history)) setMessages(history);
+    });
+
+    socket.on('receive_message', (data) => { 
+        setMessages(prev => [...prev, data]); 
+        if (data.sender === 'driver' && Capacitor.isNativePlatform()) {
+            LocalNotifications.schedule({
+                notifications: [{
+                    title: "💬 New Message from Your Driver",
+                    body: data.text,
+                    id: Math.floor(Date.now() % 100000),
+                    channelId: 'passenger_ride_alerts',
+                    smallIcon: "ic_stat_icon_config_sample"
+                }]
+            }).catch(() => {});
+        }
+    });
 
     socket.on('driver_arrived', async (data) => {
         if (data.bookingId === bookingId) {
@@ -221,8 +326,20 @@ function DriverFoundScreen() {
                 const { Haptics, ImpactStyle } = await import('@capacitor/haptics');
                 await Haptics.impact({ style: ImpactStyle.Heavy }); 
             } catch (e) { }
+
+            if (Capacitor.isNativePlatform()) {
+                LocalNotifications.schedule({
+                    notifications: [{
+                        title: "📍 Your Driver Has Arrived!",
+                        body: "Your POSO-verified tricycle is outside at the pickup point. Show your Boarding QR/PIN to begin the trip.",
+                        id: Math.floor(Date.now() % 100000),
+                        channelId: 'passenger_ride_alerts',
+                        smallIcon: "ic_stat_icon_config_sample"
+                    }]
+                }).catch(() => {});
+            }
             
-            setIsSheetExpanded(true); // === Auto-expand drawer when driver arrives ===
+            setIsSheetExpanded(true);
             setModalState({
                 isOpen: true, title: "Driver is Outside! 🛺",
                 message: "Your POSO-verified driver has arrived at the pickup location. Please proceed to the vehicle.",
@@ -259,7 +376,10 @@ function DriverFoundScreen() {
       clearInterval(heartbeat); 
       socket.off('connect', handleReconnect);
       socket.off('driver_location_update');
+      socket.off('participant_presence');
+      socket.off('ride_in_transit');
       socket.off('trip_completed'); 
+      socket.off('chat_history');
       socket.off('receive_message');
       socket.off('sos_dispatched');
       socket.off('driver_cancelled');
@@ -397,7 +517,22 @@ const executeCancel = async () => {
       
       {!isChatOpen && (
         <div className="absolute top-0 w-full p-4 pt-safe flex justify-between items-start z-[600] pointer-events-none">
-          <div></div>
+          <div>
+            {isOffline ? (
+              <div className="bg-amber-500 text-slate-950 px-3.5 py-2 rounded-full shadow-lg text-[11px] font-black uppercase tracking-wider flex items-center space-x-1.5 animate-pulse border-2 border-white">
+                <span>📡 Offline • Ride Saved (Reconnecting...)</span>
+              </div>
+            ) : driverOnlineStatus === 'offline' ? (
+              <div className="bg-slate-900/90 text-amber-400 px-3.5 py-2 rounded-full shadow-lg text-[11px] font-black uppercase tracking-wider flex items-center space-x-1.5 border border-amber-400/40">
+                <span>🟠 Driver Signal Weak • Re-syncing GPS...</span>
+              </div>
+            ) : (
+              <div className="bg-emerald-950/85 text-emerald-300 px-3 py-1.5 rounded-full shadow text-[10px] font-black uppercase tracking-wider flex items-center space-x-1.5 border border-emerald-500/30">
+                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping"></span>
+                <span>{rideStatus === 'in_transit' ? 'On Trip • Live GPS' : 'Driver Connected'}</span>
+              </div>
+            )}
+          </div>
           <button onClick={handleSOS} className="bg-red-500 hover:bg-red-600 px-4 py-2 rounded-full shadow-lg flex items-center space-x-2 pointer-events-auto cursor-pointer transition-colors animate-pulse border-2 border-white">
              <IoWarning className="text-white text-base" />
              <span className="text-xs font-black text-white uppercase tracking-widest">SOS</span>

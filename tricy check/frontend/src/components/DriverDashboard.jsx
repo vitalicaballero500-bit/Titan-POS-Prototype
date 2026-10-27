@@ -11,7 +11,7 @@ import axios from 'axios';
 import { 
   IoNavigate, IoPerson, IoTrashOutline, IoPower, 
   IoTime, IoWallet, IoDocumentText, IoCheckmarkCircle, 
-  IoLogOut, IoWarning, IoLockClosed, IoArrowForward, IoEye, IoEyeOff, IoClose
+  IoLogOut, IoWarning, IoLockClosed, IoArrowForward, IoEye, IoEyeOff, IoClose, IoMail, IoCamera
 } from "react-icons/io5"; 
 import { socket } from '../socket'; 
 import CustomModal from './CustomModal'; 
@@ -104,17 +104,199 @@ function DriverDashboard() {
 
   const [driverReport, setDriverReport] = useState({ isOpen: false, bookingId: null, passengerName: '', type: '', text: '' });
 
-  // === THE FIX: DYNAMIC GEOFENCE SYNC (Same as Passenger screens) ===
+  // === POSO OFFICIAL INBOX & LIVE TICKET MESSENGER STATE (WITH PHOTO ATTACHMENT) ===
+  const [notifications, setNotifications] = useState([]);
+  const [isInboxOpen, setIsInboxOpen] = useState(false);
+  const [ticketChat, setTicketChat] = useState({ isOpen: false, loading: false, ticket: null, replyText: '', imageFile: null, imagePreview: null, sending: false });
+
+  const openDriverTicketChat = async (ticketId) => {
+    setTicketChat({ isOpen: true, loading: true, ticket: null, replyText: '', imageFile: null, imagePreview: null, sending: false });
+    try {
+      const res = await axios.get(`https://tricycheck-api.onrender.com/api/tickets/${ticketId}`);
+      setTicketChat({ isOpen: true, loading: false, ticket: res.data, replyText: '', imageFile: null, imagePreview: null, sending: false });
+    } catch (err) {
+      setTicketChat({ isOpen: false, loading: false, ticket: null, replyText: '', imageFile: null, imagePreview: null, sending: false });
+      showModal('warning', 'Load Error', 'Could not load the POSO investigation thread.');
+    }
+  };
+
+  const sendDriverTicketReply = async (e) => {
+    if (e) e.preventDefault();
+    if ((!ticketChat.replyText.trim() && !ticketChat.imageFile) || !ticketChat.ticket) return;
+    setTicketChat(prev => ({ ...prev, sending: true }));
+    try {
+      const uid = driverUser.id || driverUser._id;
+      const formData = new FormData();
+      formData.append('senderId', uid);
+      formData.append('senderRole', 'driver');
+      formData.append('senderName', `${driverUser.firstName} ${driverUser.lastName} (Body #${driverUser.bodyNo || 'N/A'})`);
+      formData.append('targetChannel', 'driver');
+      formData.append('message', ticketChat.replyText.trim());
+      formData.append('driverExplanation', ticketChat.replyText.trim());
+      if (ticketChat.imageFile) formData.append('image', ticketChat.imageFile);
+
+      const res = await axios.post(`https://tricycheck-api.onrender.com/api/tickets/${ticketChat.ticket._id}/reply`, formData, {
+        headers: { 'Content-Type': 'multipart/form-data' }
+      });
+      setTicketChat(prev => ({ ...prev, ticket: res.data.ticket, replyText: '', imageFile: null, imagePreview: null, sending: false }));
+      fetchNotifications(uid);
+    } catch (err) {
+      setTicketChat(prev => ({ ...prev, sending: false }));
+      showModal('warning', 'Reply Failed', err.response?.data?.error || 'Could not send statement to POSO.');
+    }
+  };
+
+  // === THE FIX: DYNAMIC GEOFENCE SYNC & LIVE BOUNDARY BREACH TRACKER ===
   const [boundaryGeoJSON, setBoundaryGeoJSON] = useState(null);
+  const [isOutsideCalasiao, setIsOutsideCalasiao] = useState(false);
+
+  // === IN-APP DOCUMENT RENEWAL MODAL STATE ===
+  const [renewalModal, setRenewalModal] = useState({
+    isOpen: false,
+    docType: 'license', // 'license' | 'orcr' | 'franchise'
+    newExpiry: '',
+    file1: null,
+    file2: null,
+    submitting: false
+  });
+
+  const isDriverSuspended = 
+    driverUser?.driverStatus === 'Suspended' || 
+    driverUser?.status === 'Suspended' || 
+    driverUser?.status === 'Banned';
+
+  // === NEXT-DAY EXPIRATION ENGINE (Valid ON expiration day; Locks at 00:00:00 the next day) ===
+  const isDocExpiredNextDay = (dateString) => {
+    if (!dateString) return false;
+    const d = new Date(dateString);
+    const endOfExpDay = new Date(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), 23, 59, 59, 999);
+    return new Date() > endOfExpDay;
+  };
+
+  const expiredDocNames = [];
+  if (driverUser) {
+    if (isDocExpiredNextDay(driverUser.licenseExpiry)) expiredDocNames.push("Driver's License");
+    if (isDocExpiredNextDay(driverUser.orCrExpiry)) expiredDocNames.push("Tricycle OR/CR");
+    if (isDocExpiredNextDay(driverUser.franchisePermitExpiry)) expiredDocNames.push("Franchise Permit");
+  }
+  const isDriverExpired = expiredDocNames.length > 0;
+
+  const unreadCount = notifications.filter(n => !n.isRead).length;
+
+  const fetchNotifications = async (userId) => {
+    if (!userId) return;
+    try {
+      const res = await axios.get(`https://tricycheck-api.onrender.com/api/tickets/notifications/${userId}`);
+      setNotifications(res.data || []);
+    } catch (err) {
+      console.error("Failed to fetch POSO inbox:", err);
+    }
+  };
+
+  const handleOpenInbox = async () => {
+    setIsInboxOpen(true);
+    const uid = driverUser?.id || driverUser?._id;
+    if (uid && unreadCount > 0) {
+      try {
+        await axios.put(`https://tricycheck-api.onrender.com/api/tickets/notifications/${uid}/read`);
+        setNotifications(prev => prev.map(n => ({ ...n, isRead: true })));
+      } catch (err) {}
+    }
+  };
 
   const getComplianceStatus = (dateString) => {
-    if (!dateString) return { text: 'Missing Data', color: 'text-slate-400', icon: <IoWarning className="text-slate-400 text-xl" /> };
-    const today = new Date();
-    const expiry = new Date(dateString);
-    const daysLeft = Math.ceil((expiry - today) / (1000 * 60 * 60 * 24));
-    if (daysLeft < 0) return { text: 'Expired', color: 'text-red-500 font-bold', icon: <IoWarning className="text-red-500 text-xl animate-pulse" /> };
-    if (daysLeft <= 30) return { text: `Expiring in ${daysLeft} days`, color: 'text-orange-500 font-bold', icon: <IoWarning className="text-orange-500 text-xl animate-pulse" /> };
-    return { text: 'Valid', color: 'text-slate-400', icon: <IoCheckmarkCircle className="text-green-500 text-xl" /> };
+    if (!dateString) return { text: 'Missing Data', isExpired: false, color: 'text-slate-400', icon: <IoWarning className="text-slate-400 text-xl" /> };
+    const now = new Date();
+    const d = new Date(dateString);
+    const endOfExpDay = new Date(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), 23, 59, 59, 999);
+    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+    const expDayStart = new Date(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), 0, 0, 0, 0);
+    const daysLeft = Math.round((expDayStart - startOfToday) / (1000 * 60 * 60 * 24));
+
+    if (now > endOfExpDay) {
+      return { text: `Expired (${d.toLocaleDateString()}) • Radar Locked`, isExpired: true, color: 'text-red-600 font-black', icon: <IoWarning className="text-red-500 text-xl animate-pulse" /> };
+    }
+    if (daysLeft === 0) {
+      return { text: 'Expires Today (Locks Tomorrow)', isExpired: false, color: 'text-amber-600 font-black', icon: <IoWarning className="text-amber-500 text-xl animate-pulse" /> };
+    }
+    if (daysLeft <= 30) {
+      return { text: `Expiring in ${daysLeft} day(s) (${d.toLocaleDateString()})`, isExpired: false, color: 'text-orange-500 font-bold', icon: <IoWarning className="text-orange-500 text-xl animate-pulse" /> };
+    }
+    return { text: `Valid until ${d.toLocaleDateString()}`, isExpired: false, color: 'text-emerald-600 font-bold', icon: <IoCheckmarkCircle className="text-green-500 text-xl" /> };
+  };
+
+  const openRenewalSheet = (docType) => {
+    let currentExp = '';
+    if (docType === 'license' && driverUser?.licenseExpiry) currentExp = String(driverUser.licenseExpiry).split('T')[0];
+    if (docType === 'orcr' && driverUser?.orCrExpiry) currentExp = String(driverUser.orCrExpiry).split('T')[0];
+    if (docType === 'franchise' && driverUser?.franchisePermitExpiry) currentExp = String(driverUser.franchisePermitExpiry).split('T')[0];
+
+    setRenewalModal({
+      isOpen: true,
+      docType,
+      newExpiry: currentExp,
+      file1: null,
+      file2: null,
+      submitting: false
+    });
+  };
+
+  const submitDocumentRenewal = async (e) => {
+    if (e) e.preventDefault();
+    if (!renewalModal.newExpiry) {
+      return showModal('warning', 'Missing Expiration Date', 'Please select the new expiration date printed on your renewed document.');
+    }
+    const expYear = parseInt(String(renewalModal.newExpiry).split('-')[0], 10);
+    const todayISO = new Date().toISOString().split('T')[0];
+    const maxAllowedYear = renewalModal.docType === 'license' ? 2036 : 2029;
+    if (renewalModal.newExpiry < todayISO || expYear < 2026 || expYear > maxAllowedYear) {
+      return showModal(
+        'warning',
+        'Invalid Expiration Year',
+        renewalModal.docType === 'license'
+          ? 'LTO Driver\'s License expiration year must be between 2026 and 2036 (max 10-year validity).'
+          : 'LTO OR/CR and MTOP Franchise Permit expiration year must be between 2026 and 2029 (1 to 3-year validity).'
+      );
+    }
+    if (!renewalModal.file1) {
+      return showModal('warning', 'Missing Document Photo', 'Please attach a clear photo of your renewed document for POSO verification.');
+    }
+
+    setRenewalModal(prev => ({ ...prev, submitting: true }));
+    try {
+      const uid = driverUser.id || driverUser._id;
+      const token = localStorage.getItem('token');
+      const formData = new FormData();
+
+      if (renewalModal.docType === 'license') {
+        formData.append('licenseExpiry', renewalModal.newExpiry);
+        formData.append('licensePic', renewalModal.file1);
+      } else if (renewalModal.docType === 'orcr') {
+        formData.append('orCrExpiry', renewalModal.newExpiry);
+        formData.append('orPic', renewalModal.file1);
+        if (renewalModal.file2) formData.append('crPic', renewalModal.file2);
+      } else if (renewalModal.docType === 'franchise') {
+        formData.append('franchisePermitExpiry', renewalModal.newExpiry);
+        formData.append('franchisePic', renewalModal.file1);
+      }
+
+      const res = await axios.post(`https://tricycheck-api.onrender.com/api/admin/drivers/${uid}/submit-renewal`, formData, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'multipart/form-data'
+        }
+      });
+
+      const updated = { ...driverUser, ...(res.data?.driver || {}), renewalStatus: 'Pending' };
+      setDriverUser(updated);
+      localStorage.setItem('user', JSON.stringify(updated));
+      setRenewalModal({ isOpen: false, docType: 'license', newExpiry: '', file1: null, file2: null, submitting: false });
+      fetchNotifications(uid);
+      showModal('success', 'Renewal Submitted to POSO', 'Your updated document photo and expiration date have been sent to the POSO Command Center. Once approved, your profile and Booking Radar will update automatically.');
+    } catch (error) {
+      setRenewalModal(prev => ({ ...prev, submitting: false }));
+      showModal('error', 'Upload Failed', error.response?.data?.error || 'Could not upload renewal document. Check your connection.');
+    }
   };
 
   const fetchDriverHistory = async (driverId) => {
@@ -133,39 +315,65 @@ function DriverDashboard() {
       if (!Capacitor.isNativePlatform()) return;
       try {
           await LocalNotifications.createChannel({
-              id: 'ride_requests', // The critical ID we will call later
+              id: 'ride_requests',
               name: 'TricyCheck Ride Requests',
               description: 'High priority alerts for new passengers',
-              importance: 5, // 5 = MAX PRIORITY (Rings & Vibrates)
-              visibility: 1, // 1 = PUBLIC (Shows on lock screen)
+              importance: 5,
+              visibility: 1,
               vibration: true,
               sound: 'default' 
           });
-          console.log("🔔 Vibration Channel Successfully Forged.");
       } catch (error) {
           console.error("Failed to build notification channel", error);
       }
   };
   setupNotificationChannel();
-  // ===============================================
 
-  const activeBooking = localStorage.getItem("currentBookingId");
-  if (activeBooking) {
-      axios.get(`https://tricycheck-api.onrender.com/api/bookings/${activeBooking}`)
-          .then(res => {
-              const activeStatuses = ['accepted', 'in-transit', 'On Trip', 'in_progress'];
-              if (activeStatuses.includes(res.data.status)) {
+  const recoverDriverActiveRide = async () => {
+      const activeStatuses = ['accepted', 'arrived', 'in_transit', 'in-transit', 'On Trip', 'in_progress'];
+      const activeBooking = localStorage.getItem("currentBookingId");
+
+      if (activeBooking) {
+          try {
+              const res = await axios.get(`https://tricycheck-api.onrender.com/api/bookings/${activeBooking}`);
+              if (activeStatuses.includes(res.data?.status)) {
+                  localStorage.setItem("currentRideData", JSON.stringify(res.data));
                   navigate('/driver-ride', { replace: true });
-              } else {
+                  return;
+              } else if (res.data?.status === 'completed' || res.data?.status === 'cancelled') {
                   localStorage.removeItem("currentBookingId");
+                  localStorage.removeItem("currentRideData");
               }
-          })
-          .catch(() => localStorage.removeItem("currentBookingId"));
-  }
+          } catch (err) {
+              if (err.response && err.response.status === 404) {
+                  localStorage.removeItem("currentBookingId");
+                  localStorage.removeItem("currentRideData");
+              }
+          }
+      }
+
+      // Server-Side Failsafe if driver localStorage was cleared
+      const storedDriver = JSON.parse(localStorage.getItem('user') || '{}');
+      const did = storedDriver.id || storedDriver._id;
+      if (did && navigator.onLine) {
+          try {
+              const sessionRes = await axios.get(`https://tricycheck-api.onrender.com/api/bookings/active-session/${did}`);
+              if (sessionRes.data?.active && sessionRes.data?.booking && activeStatuses.includes(sessionRes.data.booking.status)) {
+                  localStorage.setItem("currentBookingId", sessionRes.data.booking._id);
+                  localStorage.setItem("currentRideData", JSON.stringify(sessionRes.data.booking));
+                  navigate('/driver-ride', { replace: true });
+              }
+          } catch (e) {}
+      }
+  };
+  recoverDriverActiveRide();
+  window.addEventListener('online', recoverDriverActiveRide);
 
   const fetchUserData = async () => {
       const storedUser = JSON.parse(localStorage.getItem('user') || '{}');
-      if (storedUser.id || storedUser._id) {
+      const uid = storedUser.id || storedUser._id;
+      if (uid) {
+          fetchNotifications(uid);
           try {
               const res = await axios.get(`https://tricycheck-api.onrender.com/api/auth/me`, {
                   headers: { Authorization: `Bearer ${localStorage.getItem('token')}` }
@@ -201,6 +409,120 @@ function DriverDashboard() {
   useEffect(() => {
     if (activeTab === 'history' && driverUser) fetchDriverHistory(driverUser.id || driverUser._id);
   }, [activeTab, driverUser]);
+
+  // === REAL-TIME POSO TRIBUNAL & INBOX WEBSOCKET LISTENERS ===
+  useEffect(() => {
+    const myId = driverUser?.id || driverUser?._id;
+    if (!myId) return;
+
+    const handleSuspended = (data) => {
+      if (data.userId === String(myId)) {
+        setIsOnline(false);
+        socket.emit('leave_driver_room');
+        setBookings([]);
+        setDriverUser(prev => {
+          const updated = {
+            ...prev,
+            status: data.status || 'Suspended',
+            driverStatus: 'Suspended',
+            suspensionReason: data.suspensionReason,
+            suspensionLiftDate: data.suspensionLiftDate
+          };
+          localStorage.setItem('user', JSON.stringify(updated));
+          return updated;
+        });
+        fetchNotifications(myId);
+        showModal(
+          'warning',
+          'POSO Disciplinary Lock',
+          `Your Booking Radar has been suspended by POSO.\n\nReason: "${data.suspensionReason}"\n\nCheck your POSO Inbox for full details.`
+        );
+      }
+    };
+
+    const handleUnbanned = (data) => {
+      if (data.userId === String(myId)) {
+        setDriverUser(prev => {
+          const updated = {
+            ...prev,
+            status: 'Active',
+            driverStatus: 'Offline',
+            suspensionReason: '',
+            suspensionLiftDate: null
+          };
+          localStorage.setItem('user', JSON.stringify(updated));
+          return updated;
+        });
+        fetchNotifications(myId);
+        showModal('success', 'Suspension Lifted', 'POSO has lifted your suspension. Your Booking Radar is now unlocked!');
+      }
+    };
+
+    const handleNewNotif = (data) => {
+      if (data.userId === String(myId)) {
+        fetchNotifications(myId);
+        if (Capacitor.isNativePlatform()) {
+          LocalNotifications.schedule({
+            notifications: [{
+              title: "📩 New Official POSO Notice",
+              body: "You have received a new compliance or mediation message in your POSO Inbox.",
+              id: Math.floor(Date.now() % 100000),
+              channelId: 'ride_requests',
+              smallIcon: "ic_stat_icon_config_sample"
+            }]
+          }).catch(() => {});
+        }
+      }
+    };
+
+    const handleLiveTicketSync = (data) => {
+      fetchNotifications(myId);
+      if (data.targetChannel === 'driver' && data.senderRole !== 'driver' && Capacitor.isNativePlatform()) {
+        LocalNotifications.schedule({
+          notifications: [{
+            title: "💬 New Message from POSO Desk",
+            body: data.message || "POSO sent an update on your ticket.",
+            id: Math.floor(Date.now() % 100000),
+            channelId: 'ride_requests',
+            smallIcon: "ic_stat_icon_config_sample"
+          }]
+        }).catch(() => {});
+      }
+      setTicketChat(prev => {
+        if (prev.isOpen && prev.ticket && String(prev.ticket._id) === String(data.ticketId)) {
+          openDriverTicketChat(data.ticketId);
+        }
+        return prev;
+      });
+    };
+
+    const handleRenewalSync = (data) => {
+      if (data.userId === String(myId) && data.driver) {
+        setDriverUser(prev => {
+          const merged = { ...prev, ...data.driver };
+          localStorage.setItem('user', JSON.stringify(merged));
+          return merged;
+        });
+        fetchNotifications(myId);
+      }
+    };
+
+    socket.on('driver_suspended', handleSuspended);
+    socket.on('driver_unbanned', handleUnbanned);
+    socket.on('driver_notification', handleNewNotif);
+    socket.on('ticket_message', handleLiveTicketSync);
+    socket.on('ticket_updated', handleLiveTicketSync);
+    socket.on('driver_renewal_updated', handleRenewalSync);
+
+    return () => {
+      socket.off('driver_suspended', handleSuspended);
+      socket.off('driver_unbanned', handleUnbanned);
+      socket.off('driver_notification', handleNewNotif);
+      socket.off('ticket_message', handleLiveTicketSync);
+      socket.off('ticket_updated', handleLiveTicketSync);
+      socket.off('driver_renewal_updated', handleRenewalSync);
+    };
+  }, [driverUser?.id, driverUser?._id]);
 
   // === THE HANDSHAKE: REGISTER DEVICE FOR CLOUD PINGS ===
   const registerPushNotifications = async () => {
@@ -271,13 +593,25 @@ function DriverDashboard() {
               { enableHighAccuracy: true, timeout: 5000, maximumAge: 0 },
               (position, err) => {
                   if (position) {
+                      const lat = position.coords.latitude;
+                      const lng = position.coords.longitude;
+
+                      if (!devModeBypass) {
+                          try {
+                              const pt = turf.point([lng, lat]);
+                              const poly = boundaryGeoJSON ? turf.feature(boundaryGeoJSON) : turf.bboxPolygon([120.3200, 15.9800, 120.3900, 16.0500]);
+                              const inside = turf.booleanPointInPolygon(pt, poly);
+                              setIsOutsideCalasiao(!inside);
+                          } catch (e) {}
+                      }
+
                       socket.emit('driver_location_update', {
                           driverId: driverUser?.id || driverUser?._id,
                           driverName: `${driverUser?.firstName} ${driverUser?.lastName}`,
                           bodyNo: driverUser?.bodyNo,
                           homeToda: driverUser?.homeToda,
-                          lat: position.coords.latitude,
-                          lng: position.coords.longitude,
+                          lat,
+                          lng,
                           status: 'Available'
                       });
                   }
@@ -552,37 +886,75 @@ const handleAccept = async (booking) => {
   };
 
   const submitDriverReport = async () => {
-      if (!driverReport.type) return showModal('warning', 'Missing Category', 'Please select a violation category.');
+      if (!driverReport.type) return showModal('warning', 'Missing Category', 'Please select an issue category.');
       if (!driverReport.text.trim()) return showModal('warning', 'Empty Report', 'Please describe the issue.');
       try {
+          const uid = driverUser.id || driverUser._id;
+          const isPassengerReport = Boolean(driverReport.bookingId);
+          let gpsSnapshot = undefined;
+
+          try {
+              const pos = await Geolocation.getCurrentPosition({ enableHighAccuracy: true, timeout: 5000 });
+              gpsSnapshot = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+          } catch (geoErr) {}
+
           await axios.post('https://tricycheck-api.onrender.com/api/tickets', {
-              driverId: driverUser.id || driverUser._id,
-              bookingId: driverReport.bookingId,
+              driverId: uid,
+              bookingId: driverReport.bookingId || undefined,
               type: driverReport.type,
-              priority: 'High',
-              description: `Report against passenger [${driverReport.passengerName}]: ${driverReport.text}`
+              priority: isPassengerReport || driverReport.type === 'Safety Issue' ? 'High' : 'Normal',
+              description: isPassengerReport 
+                ? `Report against passenger [${driverReport.passengerName}]: ${driverReport.text.trim()}`
+                : driverReport.text.trim(),
+              location: gpsSnapshot
           });
           setDriverReport({ isOpen: false, bookingId: null, passengerName: '', type: '', text: '' });
-          showModal('success', 'Report Submitted', 'POSO has received your report and will investigate the passenger.');
+          fetchNotifications(uid);
+          showModal('success', 'Ticket Logged', 'POSO has received your report. You can view updates and chat with POSO inside your POSO Inbox.');
       } catch (error) {
-          showModal('error', 'Report Failed', 'Failed to submit the report. Check connection.');
+          showModal('error', 'Report Failed', error.response?.data?.error || 'Failed to submit the report. Check connection.');
       }
   };
 
   return (
     <div className="h-[100dvh] pb-safe overflow-hidden w-full bg-slate-50 flex flex-col overflow-hidden shadow-2xl relative">
       
-      <div className={`pt-12 pb-6 px-6 shadow-md z-10 shrink-0 transition-colors duration-500 rounded-b-[30px] ${ activeTab === 'radar' ? (isOnline ? 'bg-angkasBlue text-white' : 'bg-slate-800 text-white') : 'bg-white text-slate-800 border-b border-slate-200' }`}>
+      <div className={`pt-12 pb-6 px-6 shadow-md z-10 shrink-0 transition-colors duration-500 rounded-b-[30px] ${ activeTab === 'radar' ? (isDriverSuspended ? 'bg-red-950 text-white' : isOnline ? 'bg-angkasBlue text-white' : 'bg-slate-800 text-white') : 'bg-white text-slate-800 border-b border-slate-200' }`}>
         <div className="flex justify-between items-center pt-safe">
           <div>
               <h1 className="font-black text-2xl tracking-tight">{activeTab === 'radar' && 'Booking Radar'}{activeTab === 'history' && 'Earnings & History'}{activeTab === 'profile' && 'Driver Profile'}</h1>
               {activeTab === 'radar' && (
                 <div className="flex items-center space-x-2 mt-2">
-                  {isOnline ? (<><div className="relative flex h-3 w-3"><span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-green-400 opacity-75"></span><span className="relative inline-flex rounded-full h-3 w-3 bg-green-500"></span></div><p className="text-emerald-100 text-sm font-medium">Live • {bookings.length} Request(s)</p></>) : (<><div className="w-3 h-3 rounded-full bg-slate-500"></div><p className="text-slate-400 text-sm font-medium">Offline</p></>)}
+                  {isDriverSuspended ? (
+                    <><div className="w-3 h-3 rounded-full bg-red-500 animate-pulse"></div><p className="text-red-300 text-sm font-bold">Suspended by POSO</p></>
+                  ) : isOnline ? (
+                    <><div className="relative flex h-3 w-3"><span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-green-400 opacity-75"></span><span className="relative inline-flex rounded-full h-3 w-3 bg-green-500"></span></div><p className="text-emerald-100 text-sm font-medium">Live • {bookings.length} Request(s)</p></>
+                  ) : (
+                    <><div className="w-3 h-3 rounded-full bg-slate-500"></div><p className="text-slate-400 text-sm font-medium">Offline</p></>
+                  )}
                 </div>
               )}
               {activeTab !== 'radar' && <p onClick={handleSecretClick} className="text-sm font-medium text-slate-500 mt-1 select-none cursor-pointer hover:text-angkasBlue transition-colors">POSO Calasiao Regulated</p>}
           </div>
+
+          {/* === POSO OFFICIAL INBOX MAIL BUTTON (48px Touch Target) === */}
+          <button 
+            type="button"
+            onClick={handleOpenInbox}
+            className={`relative w-12 h-12 rounded-2xl flex items-center justify-center transition-all active:scale-90 shadow-sm ${
+              activeTab === 'radar' 
+                ? 'bg-white/10 text-white hover:bg-white/20 border border-white/15' 
+                : 'bg-slate-100 text-slate-700 hover:bg-slate-200 border border-slate-200'
+            }`}
+            title="POSO Official Inbox"
+          >
+            <IoMail className="text-2xl" />
+            {unreadCount > 0 && (
+              <span className="absolute -top-1 -right-1 min-w-[20px] h-5 px-1 bg-red-500 text-white text-[10px] font-black rounded-full flex items-center justify-center border-2 border-slate-900 animate-bounce">
+                {unreadCount}
+              </span>
+            )}
+          </button>
         </div>
       </div>
 
@@ -591,10 +963,95 @@ const handleAccept = async (booking) => {
           <div className="p-4 space-y-4 animate-fade-in">
               <div className="bg-white rounded-2xl p-5 shadow-sm border border-slate-200 flex flex-col space-y-4">
                 <div className="flex items-center justify-between">
-                  <div className="flex items-center space-x-3"><div className="w-10 h-10 bg-emerald-50 text-emerald-500 rounded-full flex items-center justify-center text-xl shrink-0"><IoNavigate /></div><div className="truncate pr-2"><p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Status</p><p className="text-sm font-black text-slate-800 truncate">Boundaryless Mode</p></div></div>
-                  <div className="text-right shrink-0"><p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Region</p><p className={`text-xl font-black text-angkasBlue`}>Calasiao</p></div>
+                  <div className="flex items-center space-x-3">
+                    <div className={`w-10 h-10 rounded-full flex items-center justify-center text-xl shrink-0 ${isDriverSuspended ? 'bg-red-100 text-red-600' : 'bg-emerald-50 text-emerald-500'}`}>
+                      {isDriverSuspended ? <IoWarning /> : <IoNavigate />}
+                    </div>
+                    <div className="truncate pr-2">
+                      <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Status</p>
+                      <p className={`text-sm font-black truncate ${isDriverSuspended ? 'text-red-600' : 'text-slate-800'}`}>
+                        {isDriverSuspended ? (driverUser?.status === 'Banned' ? 'Permanently Banned' : 'Dispatch Suspended') : 'Boundaryless Mode'}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="text-right shrink-0"><p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Region</p><p className="text-xl font-black text-angkasBlue">Calasiao</p></div>
                 </div>
-                {isOnline ? (
+
+                {/* === OUTSIDE CALASIAO BOUNDARY WARNING BANNER === */}
+                {isOnline && isOutsideCalasiao && (
+                  <div className="bg-amber-50 border-2 border-amber-400 rounded-2xl p-3.5 flex items-start space-x-3 animate-pulse">
+                    <IoWarning className="text-amber-600 text-2xl shrink-0 mt-0.5" />
+                    <div>
+                      <p className="text-xs font-black text-amber-900 uppercase tracking-wider">Outside Calasiao Jurisdiction</p>
+                      <p className="text-[11px] font-bold text-amber-800 mt-0.5">
+                        Your GPS indicates you have crossed outside Calasiao borders. Please return inside Calasiao to receive nearby passenger bookings.
+                      </p>
+                    </div>
+                  </div>
+                )}
+
+                {/* === SUSPENDED OR EXPIRED RADAR LOCKOUT VS NORMAL HUNTING BUTTON === */}
+                {isDriverSuspended ? (
+                  <div className="bg-red-50 border-2 border-red-200 rounded-2xl p-4 space-y-3">
+                    <div className="flex items-start space-x-2.5">
+                      <IoWarning className="text-red-600 text-xl shrink-0 mt-0.5" />
+                      <div>
+                        <p className="text-xs font-black text-red-900 uppercase tracking-wider">
+                          {driverUser?.status === 'Banned' ? 'Permanent Dispatch Revocation' : 'Temporary Dispatch Suspension'}
+                        </p>
+                        <p className="text-xs font-bold text-red-700 mt-1">
+                          Reason: "{driverUser?.suspensionReason || 'POSO Administrative Violation'}"
+                        </p>
+                        <p className="text-[11px] font-bold text-red-600/80 mt-1">
+                          Unlock Schedule: {driverUser?.status === 'Banned' || !driverUser?.suspensionLiftDate 
+                            ? 'Indefinite — Report to POSO Office' 
+                            : new Date(driverUser.suspensionLiftDate).toLocaleString('en-PH', { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' })}
+                        </p>
+                      </div>
+                    </div>
+                    <button 
+                      type="button"
+                      disabled
+                      className="w-full bg-slate-200 text-slate-500 py-4 rounded-xl font-black text-sm uppercase tracking-wider cursor-not-allowed border border-slate-300"
+                    >
+                      🔒 Start Finding Rides (Locked)
+                    </button>
+                    <button 
+                      type="button"
+                      onClick={handleOpenInbox}
+                      className="w-full bg-red-600 text-white py-3.5 rounded-xl font-black text-xs uppercase tracking-wider active:scale-95 transition-all flex items-center justify-center space-x-2 shadow-md"
+                    >
+                      <IoMail className="text-base" />
+                      <span>Read Official POSO Notice in Inbox</span>
+                    </button>
+                  </div>
+                ) : isDriverExpired ? (
+                  <div className="bg-red-50 border-2 border-red-300 rounded-2xl p-4 space-y-3">
+                    <div className="flex items-start space-x-2.5">
+                      <IoWarning className="text-red-600 text-2xl shrink-0 mt-0.5 animate-pulse" />
+                      <div>
+                        <p className="text-xs font-black text-red-900 uppercase tracking-wider">
+                          Credential Expired • Dispatch Locked
+                        </p>
+                        <p className="text-xs font-bold text-red-700 mt-1">
+                          Expired Document(s): <b>{expiredDocNames.join(', ')}</b>
+                        </p>
+                        <p className="text-[11px] font-medium text-red-800 mt-1">
+                          {driverUser?.renewalStatus === 'Pending'
+                            ? '🟡 Your renewal photo is currently awaiting POSO verification. Your radar will unlock automatically once approved.'
+                            : 'Upload your renewed document and new expiration date in your Profile Vault to unlock your Booking Radar.'}
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('profile')}
+                      className="w-full bg-emerald-600 text-white py-3.5 rounded-xl font-black text-xs uppercase tracking-wider active:scale-95 transition-all shadow-md"
+                    >
+                      {driverUser?.renewalStatus === 'Pending' ? 'View Pending Renewal in Profile' : '📷 Upload Renewed Document Now'}
+                    </button>
+                  </div>
+                ) : isOnline ? (
                   <button onClick={handleToggleHunting} className="w-full bg-red-50 text-red-600 py-4 rounded-2xl font-black text-base border border-red-200 active:scale-[0.98] transition-all shadow-sm">
                     Stop Finding (Go Offline)
                   </button>
@@ -768,11 +1225,86 @@ const handleAccept = async (booking) => {
             </div>
 
             <div>
-              <h3 className="text-xs font-black text-slate-500 uppercase tracking-widest mb-4 ml-1">POSO Compliance Vault</h3>
+              <div className="flex justify-between items-center mb-3 ml-1">
+                <h3 className="text-xs font-black text-slate-500 uppercase tracking-widest">POSO Compliance & Renewal Vault</h3>
+                {driverUser?.renewalStatus === 'Pending' && (
+                  <span className="bg-amber-100 text-amber-800 border border-amber-300 text-[10px] font-black px-2.5 py-0.5 rounded-full uppercase">
+                    🟡 Renewal Under POSO Audit
+                  </span>
+                )}
+              </div>
+
+              {driverUser?.renewalStatus === 'Rejected' && driverUser?.renewalRejectionReason && (
+                <div className="mb-3 bg-red-50 border border-red-200 p-3.5 rounded-2xl text-xs font-bold text-red-800">
+                  ⚠️ Renewal Returned by POSO: "{driverUser.renewalRejectionReason}" — Please re-upload a clear photo below.
+                </div>
+              )}
+
               <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden divide-y divide-slate-100">
-                <div className="p-4 flex justify-between items-center"><div className="flex items-center space-x-3"><IoDocumentText className="text-slate-400 text-xl" /><div><p className="font-bold text-sm text-slate-800">Driver's License</p><p className={`text-xs ${getComplianceStatus(driverUser?.licenseExpiry).color}`}>{getComplianceStatus(driverUser?.licenseExpiry).text}</p></div></div>{getComplianceStatus(driverUser?.licenseExpiry).icon}</div>
-                <div className="p-4 flex justify-between items-center"><div className="flex items-center space-x-3"><IoDocumentText className="text-slate-400 text-xl" /><div><p className="font-bold text-sm text-slate-800">Tricycle OR/CR</p><p className={`text-xs ${getComplianceStatus(driverUser?.orCrExpiry).color}`}>{getComplianceStatus(driverUser?.orCrExpiry).text}</p></div></div>{getComplianceStatus(driverUser?.orCrExpiry).icon}</div>
-                <div className="p-4 flex justify-between items-center"><div className="flex items-center space-x-3"><IoDocumentText className="text-slate-400 text-xl" /><div><p className="font-bold text-sm text-slate-800">Franchise Permit</p><p className={`text-xs ${getComplianceStatus(driverUser?.franchisePermitExpiry).color}`}>{getComplianceStatus(driverUser?.franchisePermitExpiry).text}</p></div></div>{getComplianceStatus(driverUser?.franchisePermitExpiry).icon}</div>
+                {[
+                  { 
+                    key: 'license', 
+                    title: "Driver's License", 
+                    exp: driverUser?.licenseExpiry, 
+                    url: driverUser?.pendingRenewal?.licensePic || driverUser?.licensePic,
+                    secondUrl: null
+                  },
+                  { 
+                    key: 'orcr', 
+                    title: "Tricycle OR/CR", 
+                    exp: driverUser?.orCrExpiry, 
+                    url: driverUser?.pendingRenewal?.orPic || driverUser?.orPic || driverUser?.orcrPic,
+                    secondUrl: driverUser?.pendingRenewal?.crPic || driverUser?.crPic || driverUser?.orcrPic
+                  },
+                  { 
+                    key: 'franchise', 
+                    title: "Calasiao MTOP Franchise Permit", 
+                    exp: driverUser?.franchisePermitExpiry, 
+                    url: driverUser?.pendingRenewal?.franchisePic || driverUser?.franchisePic,
+                    secondUrl: null
+                  }
+                ].map(doc => {
+                  const st = getComplianceStatus(doc.exp);
+                  return (
+                    <div key={doc.key} className="p-4 flex justify-between items-center gap-2">
+                      <div className="flex items-center space-x-3 min-w-0">
+                        <IoDocumentText className={`text-xl shrink-0 ${st.isExpired ? 'text-red-500 animate-pulse' : 'text-slate-400'}`} />
+                        <div className="truncate">
+                          <p className="font-black text-sm text-slate-800 truncate">{doc.title}</p>
+                          <p className={`text-xs ${st.color}`}>{st.text}</p>
+                        </div>
+                      </div>
+                      <div className="flex items-center space-x-1.5 shrink-0">
+                        {(doc.url || doc.secondUrl) && (
+                          <button
+                            type="button"
+                            onClick={() => setSelectedReceipt({ 
+                              isDocPreview: true, 
+                              title: doc.title, 
+                              url: doc.url || doc.secondUrl,
+                              orUrl: doc.url,
+                              crUrl: doc.secondUrl,
+                              activeSubTab: 'or'
+                            })}
+                            className="px-2.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 rounded-xl active:scale-95 transition-all flex items-center space-x-1 text-[11px] font-black"
+                            title="View Uploaded Document Photo"
+                          >
+                            <IoEye className="text-sm text-angkasBlue" />
+                            <span>View</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => openRenewalSheet(doc.key)}
+                          className="px-3 py-2 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-xl font-black text-[11px] uppercase tracking-wider active:scale-95 transition-all"
+                        >
+                          Renew
+                        </button>
+                        {st.icon}
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             </div>
 
@@ -796,44 +1328,115 @@ const handleAccept = async (booking) => {
       </div>
 
       {driverReport.isOpen && (
-         <div className="absolute inset-0 bg-slate-900/60 z-[500] flex items-center justify-center p-4 backdrop-blur-sm animate-fade-in">
+         <div className="absolute inset-0 bg-slate-900/60 z-[700] flex items-center justify-center p-4 backdrop-blur-sm animate-fade-in">
              <div className="bg-white w-full rounded-3xl p-6 shadow-2xl animate-slide-up">
                 <div className="flex items-center space-x-2 mb-2">
                     <IoWarning className="text-red-500 text-3xl" />
-                    <h3 className="font-black text-xl text-slate-900">Report Passenger</h3>
+                    <h3 className="font-black text-xl text-slate-900">
+                      {driverReport.bookingId ? 'Report Passenger' : 'Report Issue to POSO'}
+                    </h3>
                 </div>
-                <p className="text-xs text-slate-500 mb-4 font-medium">Was {driverReport.passengerName} abusive, aggressive, or attempting a scam? Submit a formal report to POSO.</p>
+                <p className="text-xs text-slate-500 mb-4 font-medium">
+                  {driverReport.bookingId 
+                    ? `Was ${driverReport.passengerName} abusive, aggressive, or attempting a scam? Submit a formal report to POSO.`
+                    : 'Submit an official support ticket, lost item report, or safety concern directly to the POSO Command Center.'}
+                </p>
                 
                 <select 
                    className="w-full bg-slate-50 border border-slate-200 rounded-2xl p-4 text-sm font-bold text-slate-800 mb-3 outline-none focus:border-red-500 focus:ring-4 focus:ring-red-100 transition-all appearance-none cursor-pointer"
                    value={driverReport.type}
                    onChange={(e) => setDriverReport({...driverReport, type: e.target.value})}
                 >
-                   <option value="" disabled>-- Select Violation Type --</option>
-                   <option value="Unpaid / Shortchanged Fare">Unpaid / Shortchanged Fare</option>
-                   <option value="Rude / Aggressive Passenger">Rude / Aggressive Passenger</option>
-                   <option value="Damaged Tricycle">Damaged Tricycle</option>
-                   <option value="No Show / Scam Booking">No Show / Scam Booking</option>
-                   <option value="Other">Other</option>
+                   <option value="" disabled>-- Select Category --</option>
+                   {driverReport.bookingId ? (
+                     <>
+                       <option value="Unpaid / Shortchanged Fare">Unpaid / Shortchanged Fare</option>
+                       <option value="Rude / Aggressive Passenger">Rude / Aggressive Passenger</option>
+                       <option value="Damaged Tricycle">Damaged Tricycle</option>
+                       <option value="No Show / Scam Booking">No Show / Scam Booking</option>
+                       <option value="Lost Item">Passenger Left Item Behind</option>
+                       <option value="Other">Other</option>
+                     </>
+                   ) : (
+                     <>
+                       <option value="General Inquiry">General LGU Inquiry</option>
+                       <option value="Lost Item">Found Passenger Item (Surrender to POSO)</option>
+                       <option value="Safety Issue">Road Hazard / Safety Incident</option>
+                       <option value="App Bug">App Glitch / Technical Issue</option>
+                       <option value="Other">Other Concern</option>
+                     </>
+                   )}
                 </select>
 
                 <textarea 
                     className="w-full bg-slate-50 border border-slate-200 rounded-2xl p-4 text-sm font-medium text-slate-800 mb-6 outline-none focus:border-red-500 focus:ring-4 focus:ring-red-100 transition-all resize-none" 
                     rows="4" 
-                    placeholder="Describe the incident here..." 
+                    placeholder="Provide clear details for the POSO desk officer..." 
                     value={driverReport.text}
                     onChange={(e) => setDriverReport({...driverReport, text: e.target.value})}
                 ></textarea>
                 
                 <div className="flex space-x-3">
-                    <button onClick={() => setDriverReport({ isOpen: false, bookingId: null, passengerName: '', text: '' })} className="flex-1 py-3.5 text-slate-600 font-bold bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors">Cancel</button>
-                    <button onClick={submitDriverReport} className="flex-1 py-3.5 text-white font-bold bg-red-500 hover:bg-red-600 active:scale-95 shadow-lg shadow-red-500/30 rounded-xl transition-all">Submit Report</button>
+                    <button onClick={() => setDriverReport({ isOpen: false, bookingId: null, passengerName: '', type: '', text: '' })} className="flex-1 py-3.5 text-slate-600 font-bold bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors">Cancel</button>
+                    <button onClick={submitDriverReport} className="flex-1 py-3.5 text-white font-bold bg-red-500 hover:bg-red-600 active:scale-95 shadow-lg shadow-red-500/30 rounded-xl transition-all">Submit Ticket</button>
                 </div>
              </div>
          </div>
       )}
 
-      {selectedReceipt && (
+      {selectedReceipt && selectedReceipt.isDocPreview && (
+        <div className="fixed inset-0 bg-slate-950/95 z-[850] flex flex-col justify-between p-6 pt-14 pb-10 backdrop-blur-md animate-fade-in" onClick={() => setSelectedReceipt(null)}>
+          <div className="space-y-3" onClick={e => e.stopPropagation()}>
+            <div className="flex justify-between items-center text-white">
+              <div>
+                <span className="text-[10px] font-black uppercase tracking-widest text-emerald-400 block">Uploaded KYC Credential</span>
+                <h3 className="text-lg font-black">{selectedReceipt.title}</h3>
+              </div>
+              <button onClick={() => setSelectedReceipt(null)} className="p-2.5 bg-white/10 rounded-full text-white">
+                <IoClose className="text-2xl" />
+              </button>
+            </div>
+
+            {/* OR / CR SWITCHER TABS WHEN VIEWING TRICYCLE OR/CR */}
+            {selectedReceipt.orUrl && selectedReceipt.crUrl && (
+              <div className="flex bg-slate-800 p-1.5 rounded-2xl space-x-2 border border-slate-700">
+                <button
+                  type="button"
+                  onClick={() => setSelectedReceipt(prev => ({ ...prev, activeSubTab: 'or', url: prev.orUrl }))}
+                  className={`flex-1 py-2.5 rounded-xl font-black text-xs uppercase tracking-wider transition-all ${
+                    selectedReceipt.activeSubTab === 'or' ? 'bg-angkasBlue text-white shadow' : 'text-slate-400'
+                  }`}
+                >
+                  1. Official Receipt (OR)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedReceipt(prev => ({ ...prev, activeSubTab: 'cr', url: prev.crUrl }))}
+                  className={`flex-1 py-2.5 rounded-xl font-black text-xs uppercase tracking-wider transition-all ${
+                    selectedReceipt.activeSubTab === 'cr' ? 'bg-angkasBlue text-white shadow' : 'text-slate-400'
+                  }`}
+                >
+                  2. Cert. of Reg. (CR)
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="flex-1 flex items-center justify-center overflow-auto my-4" onClick={e => e.stopPropagation()}>
+            {selectedReceipt.url?.toLowerCase().endsWith('.pdf') ? (
+              <iframe src={selectedReceipt.url} title={selectedReceipt.title} className="w-full h-full bg-white rounded-2xl" />
+            ) : (
+              <img src={selectedReceipt.url} alt={selectedReceipt.title} className="max-w-full max-h-[72vh] object-contain rounded-2xl shadow-2xl border border-white/15" />
+            )}
+          </div>
+
+          <button onClick={() => setSelectedReceipt(null)} className="w-full py-4 bg-angkasBlue text-white font-black rounded-2xl">
+            Close Preview
+          </button>
+        </div>
+      )}
+
+      {selectedReceipt && !selectedReceipt.isDocPreview && (
          <div className="absolute inset-0 bg-slate-900/60 z-[500] flex items-center justify-center p-4 backdrop-blur-sm animate-fade-in" onClick={() => setSelectedReceipt(null)}>
              <div className="bg-white w-full max-w-sm rounded-3xl p-6 shadow-2xl animate-slide-up relative" onClick={e => e.stopPropagation()}>
                 <button onClick={() => setSelectedReceipt(null)} className="absolute top-4 right-4 w-8 h-8 bg-slate-100 text-slate-500 rounded-full flex items-center justify-center hover:bg-slate-200 transition-colors">
@@ -929,7 +1532,347 @@ const handleAccept = async (booking) => {
         </div>
       )}
 
-      <CustomModal isOpen={modalConfig.isOpen} type={modalConfig.type} title={modalConfig.title} message={modalConfig.message} onConfirm={modalConfig.onConfirm} onCancel={modalConfig.onCancel} confirmText={modalConfig.confirmText} />
+      {/* === POSO OFFICIAL INBOX BOTTOM SHEET MODAL === */}
+      {isInboxOpen && (
+        <div className="fixed inset-0 z-[600] flex flex-col justify-end animate-fade-in">
+          <div className="absolute inset-0 bg-slate-900/70 backdrop-blur-sm" onClick={() => setIsInboxOpen(false)}></div>
+          <div className="bg-white rounded-t-3xl shadow-2xl w-full max-h-[82dvh] flex flex-col z-10 relative pb-safe animate-slide-up overflow-hidden">
+            <div className="p-5 bg-emerald-950 text-white flex justify-between items-center shrink-0">
+              <div className="flex items-center space-x-3">
+                <div className="w-10 h-10 rounded-xl bg-amber-400 text-emerald-950 flex items-center justify-center text-xl font-black">
+                  <IoMail />
+                </div>
+                <div>
+                  <h3 className="font-black text-base tracking-tight">POSO Official Inbox</h3>
+                  <p className="text-[10px] font-bold text-emerald-300 uppercase tracking-widest">Disciplinary & Compliance Notices</p>
+                </div>
+              </div>
+              <button 
+                type="button"
+                onClick={() => setIsInboxOpen(false)} 
+                className="w-11 h-11 rounded-full bg-white/10 flex items-center justify-center text-white active:scale-90 transition-transform"
+              >
+                <IoClose className="text-xl" />
+              </button>
+            </div>
+
+            {/* INBOX ACTION BAR: REPORT ISSUE TO POSO */}
+            <div className="bg-slate-100 p-3 px-5 flex justify-between items-center border-b border-slate-200 shrink-0">
+               <span className="text-xs font-bold text-slate-600">Need LGU Assistance?</span>
+               <button 
+                  type="button"
+                  onClick={() => {
+                     setIsInboxOpen(false);
+                     setDriverReport({ isOpen: true, bookingId: null, passengerName: 'POSO General Desk', type: 'General Inquiry', text: '' });
+                  }}
+                  className="bg-emerald-600 text-white text-xs font-black px-3.5 py-1.5 rounded-xl shadow-sm hover:bg-emerald-700 active:scale-95 transition-all"
+               >
+                  + Report Issue to POSO
+               </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-4 space-y-3 bg-slate-50">
+              {notifications.length === 0 ? (
+                <div className="py-16 text-center text-slate-400">
+                  <IoMail className="text-5xl mx-auto mb-2 opacity-40" />
+                  <p className="font-bold text-sm text-slate-600">No Official Notices</p>
+                  <p className="text-xs text-slate-400 mt-1">Your POSO compliance and disciplinary inbox is clear.</p>
+                </div>
+              ) : (
+                notifications.map((notif, idx) => (
+                  <div 
+                    key={notif._id || idx} 
+                    className={`p-4 rounded-2xl border shadow-sm bg-white ${
+                      notif.type === 'warning' 
+                        ? 'border-l-4 border-l-red-500 border-slate-200' 
+                        : notif.type === 'success'
+                        ? 'border-l-4 border-l-emerald-500 border-slate-200'
+                        : 'border-l-4 border-l-blue-500 border-slate-200'
+                    }`}
+                  >
+                    <div className="flex justify-between items-start mb-1.5">
+                      <span className={`text-xs font-black uppercase tracking-wider ${
+                        notif.type === 'warning' ? 'text-red-600' : notif.type === 'success' ? 'text-emerald-600' : 'text-blue-600'
+                      }`}>
+                        {notif.title}
+                      </span>
+                      <span className="text-[10px] font-bold text-slate-400 whitespace-nowrap ml-2">
+                        {notif.createdAt ? new Date(notif.createdAt).toLocaleDateString('en-PH', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : ''}
+                      </span>
+                    </div>
+                    <p className="text-xs font-medium text-slate-700 whitespace-pre-line leading-relaxed">
+                      {notif.message}
+                    </p>
+
+                    {/* DRIVER IN-APP POSO MESSENGER BUTTON (NO CLUNKY NATIVE PROMPT) */}
+                    {notif.ticketId && (
+                      <div className="mt-3 pt-2.5 border-t border-slate-100 flex justify-end">
+                        <button
+                          type="button"
+                          onClick={() => openDriverTicketChat(notif.ticketId)}
+                          className="bg-emerald-950 text-amber-400 font-black text-[11px] uppercase tracking-wider px-4 py-2.5 rounded-xl active:scale-95 transition-all shadow-sm flex items-center space-x-1.5"
+                        >
+                          <IoMail className="text-sm" />
+                          <span>Open POSO Chat / Reply</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
+
+            <div className="p-4 bg-white border-t border-slate-200 shrink-0">
+              <button 
+                type="button"
+                onClick={() => setIsInboxOpen(false)} 
+                className="w-full py-3.5 bg-slate-900 text-white rounded-xl font-black text-xs uppercase tracking-wider active:scale-95 transition-transform"
+              >
+                Close Inbox
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* === MOBILE-NATIVE POSO TICKET MESSENGER BOTTOM SHEET (DRIVER) === */}
+      {ticketChat.isOpen && (
+        <div className="fixed inset-0 z-[750] flex flex-col justify-end animate-fade-in">
+          <div className="absolute inset-0 bg-slate-950/80 backdrop-blur-sm" onClick={() => setTicketChat({ isOpen: false, loading: false, ticket: null, replyText: '', sending: false })}></div>
+          <div className="bg-white rounded-t-3xl shadow-2xl w-full max-h-[88dvh] flex flex-col z-10 relative pb-safe animate-slide-up overflow-hidden">
+            
+            <div className="p-5 bg-slate-900 text-white flex justify-between items-center shrink-0">
+              <div>
+                <span className="text-[10px] font-black uppercase tracking-widest text-amber-400">
+                  POSO Investigation Desk • {ticketChat.ticket ? `Status: ${ticketChat.ticket.status}` : 'Loading...'}
+                </span>
+                <h3 className="font-black text-base tracking-tight mt-0.5">
+                  {ticketChat.ticket?.type || 'Official Ticket Thread'}
+                </h3>
+              </div>
+              <button 
+                type="button"
+                onClick={() => setTicketChat({ isOpen: false, loading: false, ticket: null, replyText: '', sending: false })}
+                className="w-11 h-11 rounded-full bg-white/10 flex items-center justify-center text-white active:scale-90"
+              >
+                <IoClose className="text-xl" />
+              </button>
+            </div>
+
+            {ticketChat.loading ? (
+              <div className="p-12 text-center text-slate-400 font-bold animate-pulse">Loading encrypted POSO thread...</div>
+            ) : ticketChat.ticket ? (
+              <>
+                {ticketChat.ticket.bookingId && (
+                  <div className="bg-emerald-50 px-5 py-3 border-b border-emerald-100 flex justify-between items-center text-xs shrink-0">
+                    <div className="truncate pr-2">
+                      <span className="text-[10px] font-black text-emerald-700 uppercase block">Trip Route</span>
+                      <span className="font-bold text-slate-800 truncate">
+                        {ticketChat.ticket.bookingId.pickupLocation} ➔ {ticketChat.ticket.bookingId.dropoffLocation}
+                      </span>
+                    </div>
+                    <span className="font-black text-emerald-800 shrink-0">₱{ticketChat.ticket.bookingId.fare}</span>
+                  </div>
+                )}
+
+                <div className="flex-1 overflow-y-auto p-4 space-y-3 bg-slate-50">
+                  {(ticketChat.ticket.messages || [])
+                    .filter(m => m.targetChannel === 'driver')
+                    .map((m, idx) => {
+                      const isMe = m.senderRole === 'driver';
+                      return (
+                        <div key={idx} className={`flex flex-col ${isMe ? 'items-end' : 'items-start'}`}>
+                          <span className="text-[9px] font-black text-slate-400 uppercase mb-1 px-1">
+                            {isMe ? 'You (Driver Statement)' : `${m.senderName} (POSO)`} • {new Date(m.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                          </span>
+                          <div className={`max-w-[85%] p-3.5 rounded-2xl text-xs font-medium leading-relaxed shadow-sm ${
+                            isMe ? 'bg-angkasBlue text-white rounded-br-none' : 'bg-white border border-slate-200 text-slate-800 rounded-bl-none'
+                          }`}>
+                            <p>{m.message}</p>
+                            {m.attachmentUrl && (
+                              <a href={m.attachmentUrl} target="_blank" rel="noreferrer" className="block mt-2">
+                                <img src={m.attachmentUrl} alt="Attachment" className="max-h-44 rounded-xl border border-white/20 object-cover" />
+                              </a>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+
+                  {(ticketChat.ticket.messages || []).filter(m => m.targetChannel === 'driver').length === 0 && (
+                    <div className="py-10 text-center text-slate-400 text-xs font-bold">
+                      Submit your official counter-statement or photo evidence below. It will be transmitted directly to the POSO Investigating Officer.
+                    </div>
+                  )}
+                </div>
+
+                {ticketChat.ticket.status === 'Resolved' || ticketChat.ticket.status === 'Dismissed' ? (
+                  <div className="p-4 bg-slate-100 border-t border-slate-200 text-center text-xs font-bold text-slate-500">
+                    🔒 This case has been marked as {ticketChat.ticket.status} by POSO.
+                  </div>
+                ) : (
+                  <div className="bg-white border-t border-slate-200 p-3 shrink-0 space-y-2">
+                    {ticketChat.imagePreview && (
+                      <div className="flex items-center space-x-3 bg-slate-100 p-2 rounded-xl border border-slate-200 w-max">
+                        <img src={ticketChat.imagePreview} alt="Preview" className="w-11 h-11 rounded-lg object-cover" />
+                        <span className="text-[10px] font-black text-emerald-700">Photo Attached</span>
+                        <button
+                          type="button"
+                          onClick={() => setTicketChat(prev => ({ ...prev, imageFile: null, imagePreview: null }))}
+                          className="p-1 bg-slate-300 rounded-full text-slate-700"
+                        >
+                          <IoClose />
+                        </button>
+                      </div>
+                    )}
+                    <form onSubmit={sendDriverTicketReply} className="flex space-x-2">
+                      <label className="w-11 h-11 bg-slate-100 border border-slate-200 rounded-xl flex items-center justify-center text-angkasBlue cursor-pointer active:scale-90 transition-transform shrink-0">
+                        <IoCamera className="text-xl" />
+                        <input
+                          type="file"
+                          accept="image/*"
+                          className="hidden"
+                          onChange={(e) => {
+                            const file = e.target.files?.[0];
+                            if (file) {
+                              setTicketChat(prev => ({ ...prev, imageFile: file, imagePreview: URL.createObjectURL(file) }));
+                            }
+                          }}
+                        />
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="Type statement or attach photo to POSO..."
+                        value={ticketChat.replyText}
+                        onChange={e => setTicketChat(prev => ({ ...prev, replyText: e.target.value }))}
+                        className="flex-1 p-3.5 bg-slate-100 border border-slate-200 rounded-xl text-xs font-bold text-slate-800 outline-none focus:border-angkasBlue"
+                      />
+                      <button
+                        type="submit"
+                        disabled={ticketChat.sending || (!ticketChat.replyText.trim() && !ticketChat.imageFile)}
+                        className="px-5 bg-angkasBlue text-white font-black text-xs uppercase rounded-xl active:scale-95 transition-all disabled:opacity-50"
+                      >
+                        {ticketChat.sending ? '...' : 'Send'}
+                      </button>
+                    </form>
+                  </div>
+                )}
+              </>
+            ) : null}
+          </div>
+        </div>
+      )}
+
+      {/* === IN-APP DRIVER DOCUMENT RENEWAL BOTTOM SHEET MODAL === */}
+      {renewalModal.isOpen && (
+        <div className="fixed inset-0 z-[800] flex flex-col justify-end animate-fade-in">
+          <div 
+            className="absolute inset-0 bg-slate-950/80 backdrop-blur-sm" 
+            onClick={() => !renewalModal.submitting && setRenewalModal(prev => ({ ...prev, isOpen: false }))}
+          ></div>
+          <div className="bg-white rounded-t-3xl shadow-2xl w-full p-6 z-10 relative pb-safe animate-slide-up space-y-4">
+            <div className="flex justify-between items-center border-b border-slate-100 pb-3">
+              <div>
+                <span className="text-[10px] font-black uppercase tracking-widest text-emerald-600 block">
+                  POSO Credential Renewal
+                </span>
+                <h3 className="text-lg font-black text-slate-900">
+                  {renewalModal.docType === 'license' && "Renew LTO Driver's License"}
+                  {renewalModal.docType === 'orcr' && "Renew Tricycle LTO OR/CR"}
+                  {renewalModal.docType === 'franchise' && "Renew Calasiao MTOP Franchise Permit"}
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={renewalModal.submitting}
+                onClick={() => setRenewalModal(prev => ({ ...prev, isOpen: false }))}
+                className="w-9 h-9 rounded-full bg-slate-100 flex items-center justify-center text-slate-500"
+              >
+                <IoClose className="text-xl" />
+              </button>
+            </div>
+
+            <form onSubmit={submitDocumentRenewal} className="space-y-4">
+              <div>
+                <label className="block text-[10px] font-black text-slate-500 uppercase tracking-widest mb-1.5">
+                  1. New Expiration Date *
+                </label>
+                <input
+                  required
+                  type="date"
+                  min={new Date().toISOString().split('T')[0]}
+                  max="2036-12-31"
+                  value={renewalModal.newExpiry}
+                  onChange={e => setRenewalModal(prev => ({ ...prev, newExpiry: e.target.value }))}
+                  className="w-full p-3.5 bg-slate-50 border border-slate-200 rounded-xl font-bold text-sm text-slate-800 outline-none focus:border-angkasBlue"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[10px] font-black text-slate-500 uppercase tracking-widest mb-1.5">
+                  {renewalModal.docType === 'orcr' ? '2A. Upload New LTO Official Receipt (OR) Photo *' : '2. Upload Clear Photo of Renewed Document *'}
+                </label>
+                <label className="w-full p-4 bg-emerald-50/70 border-2 border-dashed border-emerald-300 rounded-2xl flex items-center justify-center space-x-2 cursor-pointer text-xs font-black text-emerald-800 active:scale-95 transition-transform">
+                  <IoCamera className="text-xl text-angkasBlue" />
+                  <span>{renewalModal.file1 ? `✔ ${renewalModal.file1.name}` : 'Tap to Take Photo or Upload Image'}</span>
+                  <input
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={e => {
+                      const f = e.target.files?.[0];
+                      if (f) setRenewalModal(prev => ({ ...prev, file1: f }));
+                    }}
+                  />
+                </label>
+              </div>
+
+              {renewalModal.docType === 'orcr' && (
+                <div>
+                  <label className="block text-[10px] font-black text-slate-500 uppercase tracking-widest mb-1.5">
+                    2B. Upload Certificate of Registration (CR) Photo (Optional)
+                  </label>
+                  <label className="w-full p-3.5 bg-slate-50 border border-slate-200 rounded-2xl flex items-center justify-center space-x-2 cursor-pointer text-xs font-bold text-slate-600">
+                    <IoCamera className="text-lg text-slate-500" />
+                    <span>{renewalModal.file2 ? `✔ ${renewalModal.file2.name}` : 'Attach Updated CR Photo (If Changed)'}</span>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      className="hidden"
+                      onChange={e => {
+                        const f = e.target.files?.[0];
+                        if (f) setRenewalModal(prev => ({ ...prev, file2: f }));
+                      }}
+                    />
+                  </label>
+                </div>
+              )}
+
+              <div className="bg-amber-50 border border-amber-200 p-3 rounded-xl text-[11px] font-bold text-amber-900">
+                🔒 Your uploaded renewal will be sent directly to the POSO KYC Auditor. Once verified by a POSO officer, your new expiration date will take effect immediately.
+              </div>
+
+              <button
+                type="submit"
+                disabled={renewalModal.submitting}
+                className="w-full py-4 bg-angkasBlue text-white font-black text-sm uppercase tracking-wider rounded-2xl shadow-lg active:scale-95 transition-all disabled:opacity-50"
+              >
+                {renewalModal.submitting ? 'Uploading to POSO Vault...' : 'Submit Renewal for POSO Verification'}
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      <CustomModal 
+        isOpen={modalConfig.isOpen} 
+        type={modalConfig.type} 
+        title={modalConfig.title} 
+        message={modalConfig.message} 
+        onConfirm={modalConfig.onConfirm} 
+        onCancel={modalConfig.onCancel} 
+        confirmText={modalConfig.confirmText} 
+      />
     </div>
   );
 }

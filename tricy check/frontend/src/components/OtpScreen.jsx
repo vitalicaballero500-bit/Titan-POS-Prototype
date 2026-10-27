@@ -85,9 +85,23 @@ function OtpScreen() {
     try {
       const response = await axios.post('https://tricycheck-api.onrender.com/api/auth/request-otp', { phone });
       
-      // === THE FIX: CACHE NEW TRACKING ID AND PURGE MOCK ALERT ===
+      // === THE FIX: CACHE NEW TRACKING ID & DISPLAY MOCK OTP IF ACTIVE ===
       setReferenceId(response.data.referenceId);
-      setModalConfig({ isOpen: true, type: 'success', title: 'SMS Resent', message: 'A new PIN has been dispatched to your mobile number.' });
+      if (response.data.mockOtp) {
+        setModalConfig({ 
+          isOpen: true, 
+          type: 'success', 
+          title: 'Academic UAT Notification', 
+          message: `Your new Mock OTP is: ${response.data.mockOtp}` 
+        });
+      } else {
+        setModalConfig({ 
+          isOpen: true, 
+          type: 'success', 
+          title: 'SMS Resent', 
+          message: 'A new PIN has been dispatched to your mobile number.' 
+        });
+      }
       
       setTimeLeft(60); 
       setOtp(['', '', '', '', '', '']);
